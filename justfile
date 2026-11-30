@@ -1,4 +1,4 @@
-rate := "katalog-lib"
+crate := "katalog-lib"
 
 # Generate documentation for default feature set.
 docs *EXTRA:
