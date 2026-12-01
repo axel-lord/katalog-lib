@@ -1,7 +1,6 @@
 //! Sync impl.
 
 use ::core::{
-    mem,
     ops::ControlFlow::{self, Break, Continue},
     time::Duration,
 };
@@ -12,15 +11,17 @@ use ::std::{
     time::Instant,
 };
 
+use ::flume::{RecvTimeoutError, SendTimeoutError};
+
 /// Incoming message.
 #[derive(Debug, Clone)]
-pub struct Incoming(pub Box<[u8]>);
+struct Incoming(Box<[u8]>);
 
 /// Receive incoming messages forwarding them through `sender`.
 ///
 /// # Errors
 /// If the received message is too large, or an io error occurs on the stream.
-pub fn receive_incoming(
+fn receive_incoming(
     sender: ::flume::Sender<Incoming>,
     mut stream: UnixStream,
 ) -> Result<(), ::std::io::Error> {
@@ -115,7 +116,7 @@ pub fn receive_incoming(
 
 /// Outgoing message.
 #[derive(Debug, Clone)]
-pub enum Outgoing {
+enum Outgoing {
     /// Send bytes as a message.
     Message(Box<[u8]>),
     /// Kill the channel.
@@ -126,7 +127,7 @@ pub enum Outgoing {
 ///
 /// # Errors
 /// If the message to send is too large, or an io error occurs on the stream.
-pub fn send_outgoing(
+fn send_outgoing(
     receiver: ::flume::Receiver<Outgoing>,
     mut stream: UnixStream,
 ) -> Result<(), ::std::io::Error> {
@@ -222,13 +223,100 @@ pub fn send_outgoing(
     }
 }
 
+/// Sender used to send outgoing messages.
+#[derive(Debug, Clone)]
+pub struct OutgoingSender {
+    /// Message sender.
+    tx: ::flume::Sender<Outgoing>,
+    /// Timeout to use.
+    timeout: Duration,
+}
+
+impl OutgoingSender {
+    /// Send a message.
+    ///
+    /// # Errors
+    /// If there are no receivers the message is returned.
+    pub fn send(&self, message: Box<[u8]>) -> Result<(), Box<[u8]>> {
+        let mut message = Outgoing::Message(message);
+        loop {
+            match self.tx.send_timeout(message, self.timeout) {
+                Ok(_) => return Ok(()),
+                Err(err) => match err {
+                    SendTimeoutError::Timeout(msg) => {
+                        if self.tx.receiver_count() == 0 {
+                            let Outgoing::Message(msg) = msg else {
+                                unreachable!()
+                            };
+                            return Err(msg);
+                        }
+                        message = msg;
+                    }
+                    SendTimeoutError::Disconnected(msg) => {
+                        let Outgoing::Message(msg) = msg else {
+                            unreachable!()
+                        };
+                        return Err(msg);
+                    }
+                },
+            }
+        }
+    }
+
+    /// Send a kill message to the channel.
+    /// If the message can be sent true is returned.
+    pub fn kill_channel(&self) -> bool {
+        loop {
+            match self.tx.send_timeout(Outgoing::Kill, self.timeout) {
+                Ok(_) => return true,
+                Err(err) => match err {
+                    SendTimeoutError::Timeout(_) => {
+                        if self.tx.receiver_count() == 0 {
+                            return false;
+                        }
+                    }
+                    SendTimeoutError::Disconnected(_) => return false,
+                },
+            }
+        }
+    }
+}
+
+/// Receiver used to receive incoming messages.
+#[derive(Debug, Clone)]
+pub struct IncomingReceiver {
+    /// Message receiver.
+    rx: ::flume::Receiver<Incoming>,
+    /// Timeout to use.
+    timeout: Duration,
+}
+
+impl IncomingReceiver {
+    /// Receive a message. None if channel is closed.
+    pub fn recv(&self) -> Option<Box<[u8]>> {
+        loop {
+            match self.rx.recv_timeout(self.timeout) {
+                Ok(Incoming(message)) => return Some(message),
+                Err(err) => match err {
+                    RecvTimeoutError::Timeout => {
+                        if self.rx.sender_count() == 0 {
+                            return None;
+                        }
+                    }
+                    RecvTimeoutError::Disconnected => return None,
+                },
+            }
+        }
+    }
+}
+
 /// Result of joining ipc channel.
 #[derive(Debug)]
 pub struct ChannelResult {
     /// Result for reader end.
     pub read_incoming: Result<(), ::std::io::Error>,
     /// Result for writer end.
-    pub write_outgoinf: Result<(), ::std::io::Error>,
+    pub write_outgoing: Result<(), ::std::io::Error>,
 }
 
 /// Channel handle.
@@ -239,6 +327,63 @@ pub struct Channel {
 }
 
 impl Channel {
+    /// Create a channel with unbounded intra-process senders and receivers.
+    ///
+    /// # Errors
+    /// If the receiver or sender thread cannot be spawned. Or it the unix stream cannot be cloned.
+    pub fn unbounded(
+        stream: UnixStream,
+    ) -> Result<(Self, OutgoingSender, IncomingReceiver), ::std::io::Error> {
+        let (tx, out_rx) = ::flume::unbounded();
+        let (in_tx, rx) = ::flume::unbounded();
+
+        // TODO: Timeouts by config.
+        let tx = OutgoingSender {
+            tx,
+            timeout: Duration::from_millis(200),
+        };
+        let rx = IncomingReceiver {
+            rx,
+            timeout: Duration::from_millis(200),
+        };
+
+        let result = Arc::new(::smol::lock::Mutex::new(ChannelResult {
+            read_incoming: Ok(()),
+            write_outgoing: Ok(()),
+        }));
+
+        let receiver_stream = stream.try_clone()?;
+
+        let receiver_handle = ::std::thread::Builder::new()
+            .name("ipc-receiver".into())
+            .spawn(move || receive_incoming(in_tx, receiver_stream))?;
+
+        let writer_stream = stream;
+
+        let mut lock = result
+            .try_lock_arc()
+            .ok_or_else(|| ::std::io::Error::other("failed to aquire result lock"))?;
+
+        ::std::thread::Builder::new()
+            .name("ipc-sender".into())
+            .spawn(move || {
+                let write_outgoing = send_outgoing(out_rx, writer_stream);
+                match receiver_handle.join() {
+                    Ok(read_incoming) => {
+                        *lock = ChannelResult {
+                            read_incoming,
+                            write_outgoing,
+                        }
+                    }
+                    Err(payload) => ::std::panic::resume_unwind(payload),
+                }
+            })?;
+
+        let channel = Channel { result };
+
+        Ok((channel, tx, rx))
+    }
+
     /// Wait for channels to close by themselves and get results.
     pub fn join(self) -> ChannelResult {
         let mut lock = self.result.lock_blocking();
@@ -246,7 +391,7 @@ impl Channel {
             &mut lock,
             ChannelResult {
                 read_incoming: Ok(()),
-                write_outgoinf: Ok(()),
+                write_outgoing: Ok(()),
             },
         )
     }
@@ -258,7 +403,7 @@ impl Channel {
             &mut lock,
             ChannelResult {
                 read_incoming: Ok(()),
-                write_outgoinf: Ok(()),
+                write_outgoing: Ok(()),
             },
         )
     }
