@@ -28,8 +28,6 @@ pub struct ChannelConfig {
     receive_interrupt: Duration,
     /// Timeout when forwarding incoming messages, when exceeded reading is stopped.
     send_timeout: Duration,
-    /// Timeout when forwarding outgoing messages, when exceeded writing is stopped.
-    receive_timeout: Duration,
     /// Max received message size.
     max_received_size: u64,
     /// Max sent message size.
@@ -45,7 +43,6 @@ impl ChannelConfig {
             send_interrupt: Duration::from_millis(200),
             receive_interrupt: Duration::from_millis(200),
             send_timeout: Duration::from_secs(5),
-            receive_timeout: Duration::from_secs(5),
             max_received_size: u64::from_be_bytes([0, 0, 0, 0, 255, 255, 255, 255]),
             max_sent_size: u64::from_be_bytes([0, 0, 0, 0, 255, 255, 255, 255]),
         }
@@ -212,14 +209,11 @@ fn send_outgoing(
     stream.set_write_timeout(Some(config.write_interrupt))?;
 
     loop {
-        let start = Instant::now();
         let message = loop {
             match receiver.recv_timeout(config.receive_interrupt) {
                 Ok(message) => break message,
                 Err(_err) => {
-                    if receiver.sender_count() == 0
-                        || Instant::now().duration_since(start) > config.receive_timeout
-                    {
+                    if receiver.sender_count() == 0 {
                         return Ok(());
                     }
                 }
