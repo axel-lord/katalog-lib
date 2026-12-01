@@ -296,6 +296,23 @@ impl OutgoingSender {
         }
     }
 
+    /// Send a message.
+    ///
+    /// # Errors
+    /// If there are no receivers the message is returned.
+    pub async fn send_async(&self, message: Box<[u8]>) -> Result<(), Box<[u8]>> {
+        self.tx
+            .send_async(Outgoing::Message(message))
+            .await
+            .map_err(|err| {
+                let Outgoing::Message(message) = err.into_inner() else {
+                    unreachable!()
+                };
+
+                message
+            })
+    }
+
     /// Send a kill message to the channel.
     /// If the message can be sent true is returned.
     pub fn kill_channel(&self) -> bool {
@@ -312,6 +329,12 @@ impl OutgoingSender {
                 },
             }
         }
+    }
+
+    /// Send a kill message to the channel.
+    /// If the message can be sent true is returned.
+    pub async fn kill_channel_async(&self) -> bool {
+        self.tx.send_async(Outgoing::Kill).await.is_ok()
     }
 }
 
@@ -340,6 +363,12 @@ impl IncomingReceiver {
                 },
             }
         }
+    }
+
+    /// Receive a message. None if channel is closed.
+    pub async fn recv_async(&self) -> Option<Box<[u8]>> {
+        let Incoming(message) = self.rx.recv_async().await.ok()?;
+        Some(message)
     }
 }
 
