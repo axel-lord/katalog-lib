@@ -12,6 +12,8 @@ use ::std::{
 };
 
 use ::flume::{RecvTimeoutError, SendTimeoutError};
+use ::futures::FutureExt;
+use ::smol::Timer;
 
 /// Incoming message.
 #[derive(Debug, Clone)]
@@ -406,5 +408,58 @@ impl Channel {
                 write_outgoing: Ok(()),
             },
         )
+    }
+
+    /// Wait for channels to close or timeout. If the timeout is reached
+    /// None is returned.
+    pub fn join_timeout(self, timeout: Duration) -> Option<ChannelResult> {
+        ::smol::block_on(::smol::future::or(
+            self.join_async().map(Some),
+            Timer::after(timeout).map(|_| None),
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ::core::time::Duration;
+
+    use ::pretty_assertions::*;
+
+    use super::*;
+
+    /// Initialize the loger.
+    fn init_log() {
+        _ = ::env_logger::builder()
+            .filter_level(::log::LevelFilter::Info)
+            .is_test(true)
+            .try_init();
+    }
+
+    #[test]
+    fn simple_sync_test() {
+        init_log();
+        let (stream_a, stream_b) = UnixStream::pair().unwrap();
+
+        let (channel_a, outgoing, _) = Channel::unbounded(stream_a).unwrap();
+        let (channel_b, _, incoming) = Channel::unbounded(stream_b).unwrap();
+        outgoing.send("Hello there!".as_bytes().into()).unwrap();
+
+        let message = incoming.recv().unwrap();
+        let message = String::from_utf8(message.into_vec()).unwrap();
+
+        assert_str_eq!(message, "Hello there!");
+
+        outgoing.send("Hello there2!".as_bytes().into()).unwrap();
+
+        let message = incoming.recv().unwrap();
+        let message = String::from_utf8(message.into_vec()).unwrap();
+
+        assert_str_eq!(message, "Hello there2!");
+        drop((incoming, outgoing));
+        ::log::info!("waiting for stop");
+
+        channel_a.join_timeout(Duration::from_secs(5)).unwrap();
+        channel_b.join_timeout(Duration::from_secs(5)).unwrap();
     }
 }
