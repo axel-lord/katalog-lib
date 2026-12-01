@@ -15,6 +15,49 @@ use ::flume::{RecvTimeoutError, SendTimeoutError};
 use ::futures::FutureExt;
 use ::smol::Timer;
 
+/// Configuration of a channel.
+#[derive(Debug, Clone)]
+pub struct ChannelConfig {
+    /// Timeout between interrupts when reading from stream.
+    read_interrupt: Duration,
+    /// Timeout between interrupts when writing to stream.
+    write_interrupt: Duration,
+    /// Timeout between interrupts when sending incoming messages.
+    send_interrupt: Duration,
+    /// Timeout between interrupts when receiving outgoing messages.
+    receive_interrupt: Duration,
+    /// Timeout when forwarding incoming messages, when exceeded reading is stopped.
+    send_timeout: Duration,
+    /// Timeout when forwarding outgoing messages, when exceeded writing is stopped.
+    receive_timeout: Duration,
+    /// Max received message size.
+    max_received_size: u64,
+    /// Max sent message size.
+    max_sent_size: u64,
+}
+
+impl ChannelConfig {
+    /// Create a new config with default values.
+    pub const fn new() -> Self {
+        Self {
+            read_interrupt: Duration::from_millis(200),
+            write_interrupt: Duration::from_millis(200),
+            send_interrupt: Duration::from_millis(200),
+            receive_interrupt: Duration::from_millis(200),
+            send_timeout: Duration::from_secs(5),
+            receive_timeout: Duration::from_secs(5),
+            max_received_size: u64::from_be_bytes([0, 0, 0, 0, 255, 255, 255, 255]),
+            max_sent_size: u64::from_be_bytes([0, 0, 0, 0, 255, 255, 255, 255]),
+        }
+    }
+}
+
+impl Default for ChannelConfig {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 /// Incoming message.
 #[derive(Debug, Clone)]
 struct Incoming(Box<[u8]>);
@@ -26,6 +69,7 @@ struct Incoming(Box<[u8]>);
 fn receive_incoming(
     sender: ::flume::Sender<Incoming>,
     mut stream: UnixStream,
+    config: &ChannelConfig,
 ) -> Result<(), ::std::io::Error> {
     /// Read a fixed size message from stream.
     fn read_stream(
@@ -62,8 +106,7 @@ fn receive_incoming(
         }
     }
 
-    // TODO: Read timeout by config.
-    stream.set_read_timeout(Some(Duration::from_millis(200)))?;
+    stream.set_read_timeout(Some(config.read_interrupt))?;
 
     let mut buf = [0u8; size_of::<u64>()];
     loop {
@@ -79,8 +122,7 @@ fn receive_incoming(
         }
 
         // Reject large messages.
-        // TODO: Max message size by config.
-        if message_size > u32::MAX.into() {
+        if message_size > config.max_received_size {
             return Err(::std::io::Error::other("message size too large"));
         }
 
@@ -99,13 +141,11 @@ fn receive_incoming(
         let mut message = Incoming(buf.into_boxed_slice());
         let start = Instant::now();
         loop {
-            // TODO: Send timeout by config.
-            match sender.send_timeout(message, Duration::from_millis(200)) {
+            match sender.send_timeout(message, config.send_interrupt) {
                 Ok(()) => break,
                 Err(err) => {
-                    // TODO: absolute timeout byconfig.
                     if sender.receiver_count() == 0
-                        || Instant::now().duration_since(start) > Duration::from_secs(5)
+                        || Instant::now().duration_since(start) > config.send_timeout
                     {
                         return Ok(());
                     }
@@ -132,6 +172,7 @@ enum Outgoing {
 fn send_outgoing(
     receiver: ::flume::Receiver<Outgoing>,
     mut stream: UnixStream,
+    config: &ChannelConfig,
 ) -> Result<(), ::std::io::Error> {
     /// Write a fixed size message to stream.
     fn write_stream(
@@ -168,19 +209,16 @@ fn send_outgoing(
         }
     }
 
-    // TODO: Write timeot by config.
-    stream.set_write_timeout(Some(Duration::from_millis(200)))?;
+    stream.set_write_timeout(Some(config.write_interrupt))?;
 
     loop {
         let start = Instant::now();
         let message = loop {
-            // TODO: Receive timeout by config.
-            match receiver.recv_timeout(Duration::from_millis(200)) {
+            match receiver.recv_timeout(config.receive_interrupt) {
                 Ok(message) => break message,
                 Err(_err) => {
-                    // TODO: absolute timeout by config.
                     if receiver.sender_count() == 0
-                        || Instant::now().duration_since(start) > Duration::from_secs(5)
+                        || Instant::now().duration_since(start) > config.receive_timeout
                     {
                         return Ok(());
                     }
@@ -194,8 +232,7 @@ fn send_outgoing(
                     message.len().try_into().map_err(::std::io::Error::other)?;
 
                 // Reject large messages.
-                // TODO: Max message size by config.
-                if message_size > u32::MAX.into() {
+                if message_size > config.max_sent_size {
                     return Err(::std::io::Error::other("message size too large"));
                 }
 
@@ -354,13 +391,17 @@ impl Channel {
             write_outgoing: Ok(()),
         }));
 
+        let config = Arc::new(ChannelConfig::new());
+
         let receiver_stream = stream.try_clone()?;
+        let receiver_config = Arc::clone(&config);
 
         let receiver_handle = ::std::thread::Builder::new()
             .name("ipc-receiver".into())
-            .spawn(move || receive_incoming(in_tx, receiver_stream))?;
+            .spawn(move || receive_incoming(in_tx, receiver_stream, &receiver_config))?;
 
         let writer_stream = stream;
+        let writer_config = config;
 
         let mut lock = result
             .try_lock_arc()
@@ -369,7 +410,7 @@ impl Channel {
         ::std::thread::Builder::new()
             .name("ipc-sender".into())
             .spawn(move || {
-                let write_outgoing = send_outgoing(out_rx, writer_stream);
+                let write_outgoing = send_outgoing(out_rx, writer_stream, &writer_config);
                 match receiver_handle.join() {
                     Ok(read_incoming) => {
                         *lock = ChannelResult {
