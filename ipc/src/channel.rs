@@ -5,7 +5,7 @@ use ::core::{
     time::Duration,
 };
 use ::std::{
-    io::{ErrorKind, Read, Write},
+    io::{self, ErrorKind, Read, Write},
     os::unix::net::UnixStream,
     sync::Arc,
     time::Instant,
@@ -35,7 +35,7 @@ fn write_to_stream(
     stream: &mut UnixStream,
     mut buf: &[u8],
     break_condition: &dyn Fn() -> bool,
-) -> ControlFlow<Result<StopReason, ::std::io::Error>> {
+) -> ControlFlow<Result<StopReason, io::Error>> {
     loop {
         if buf.is_empty() {
             break Continue(());
@@ -65,12 +65,20 @@ fn write_to_stream(
     }
 }
 
+/// Write a message with size 0 to writer
+fn ping(
+    stream: &mut UnixStream,
+    break_condition: &dyn Fn() -> bool,
+) -> ControlFlow<Result<StopReason, io::Error>> {
+    write_to_stream(stream, &[], break_condition)
+}
+
 /// Read a fixed size message from stream.
 fn read_from_stream(
     stream: &mut UnixStream,
     mut buf: &mut [u8],
     break_condition: &dyn Fn() -> bool,
-) -> ControlFlow<Result<StopReason, ::std::io::Error>> {
+) -> ControlFlow<Result<StopReason, io::Error>> {
     loop {
         if buf.is_empty() {
             break Continue(());
@@ -152,7 +160,7 @@ fn receive_incoming(
     sender: ::flume::Sender<Incoming>,
     mut stream: UnixStream,
     config: &ChannelConfig,
-) -> Result<StopReason, ::std::io::Error> {
+) -> Result<StopReason, io::Error> {
     stream.set_read_timeout(Some(config.read_interrupt))?;
     let break_condition = || sender.receiver_count() == 0;
 
@@ -171,7 +179,7 @@ fn receive_incoming(
 
         // Reject large messages.
         if message_size > config.max_received_size {
-            return Err(::std::io::Error::other("message size too large"));
+            return Err(io::Error::other("message size too large"));
         }
 
         // Do not bother reading further if pinged.
@@ -179,7 +187,7 @@ fn receive_incoming(
             continue;
         }
 
-        let message_size = message_size.try_into().map_err(::std::io::Error::other)?;
+        let message_size = message_size.try_into().map_err(io::Error::other)?;
         let mut buf = vec![0; message_size];
 
         if let Break(result) = read_from_stream(&mut stream, &mut buf, &break_condition) {
@@ -196,7 +204,7 @@ fn receive_incoming(
                         return Ok(StopReason::Eof);
                     }
                     if Instant::now().duration_since(start) > config.send_timeout {
-                        return Err(::std::io::Error::other(format!(
+                        return Err(io::Error::other(format!(
                             "maximum send timeout of {}ms exceeded",
                             config.send_timeout.as_millis()
                         )));
@@ -225,8 +233,9 @@ fn send_outgoing(
     receiver: ::flume::Receiver<Outgoing>,
     mut stream: UnixStream,
     config: &ChannelConfig,
-) -> Result<StopReason, ::std::io::Error> {
+) -> Result<StopReason, io::Error> {
     stream.set_write_timeout(Some(config.write_interrupt))?;
+    let break_condition = || receiver.sender_count() == 0;
 
     loop {
         let message = loop {
@@ -236,20 +245,20 @@ fn send_outgoing(
                     if receiver.sender_count() == 0 {
                         return Ok(StopReason::Break);
                     }
+                    if let Break(result) = ping(&mut stream, &break_condition) {
+                        return result;
+                    }
                 }
             }
         };
 
-        let break_condition = || receiver.sender_count() == 0;
-
         match message {
             Outgoing::Message(message) => {
-                let message_size: u64 =
-                    message.len().try_into().map_err(::std::io::Error::other)?;
+                let message_size: u64 = message.len().try_into().map_err(io::Error::other)?;
 
                 // Reject large messages.
                 if message_size > config.max_sent_size {
-                    return Err(::std::io::Error::other("message size too large"));
+                    return Err(io::Error::other("message size too large"));
                 }
 
                 let buf = message_size.to_le_bytes();
@@ -398,9 +407,9 @@ impl IncomingReceiver {
 #[derive(Debug)]
 pub struct ChannelResult {
     /// Result for reader end.
-    pub read_incoming: Result<StopReason, ::std::io::Error>,
+    pub read_incoming: Result<StopReason, io::Error>,
     /// Result for writer end.
-    pub write_outgoing: Result<StopReason, ::std::io::Error>,
+    pub write_outgoing: Result<StopReason, io::Error>,
 }
 
 impl ChannelResult {
@@ -428,7 +437,7 @@ impl Channel {
     /// If the receiver or sender thread cannot be spawned. Or it the unix stream cannot be cloned.
     pub fn unbounded(
         stream: UnixStream,
-    ) -> Result<(Self, OutgoingSender, IncomingReceiver), ::std::io::Error> {
+    ) -> Result<(Self, OutgoingSender, IncomingReceiver), io::Error> {
         let (tx, out_rx) = ::flume::unbounded();
         let (in_tx, rx) = ::flume::unbounded();
 
@@ -458,7 +467,7 @@ impl Channel {
 
         let mut lock = result
             .try_lock_arc()
-            .ok_or_else(|| ::std::io::Error::other("failed to aquire result lock"))?;
+            .ok_or_else(|| io::Error::other("failed to aquire result lock"))?;
 
         ::std::thread::Builder::new()
             .name("ipc-sender".into())
