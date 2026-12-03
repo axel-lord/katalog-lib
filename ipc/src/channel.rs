@@ -11,6 +11,7 @@ use ::std::{
     time::Instant,
 };
 
+use ::bytes::{Bytes, BytesMut};
 use ::flume::{RecvTimeoutError, SendTimeoutError};
 use ::futures::FutureExt;
 use ::smol::Timer;
@@ -150,7 +151,7 @@ impl Default for ChannelConfig {
 
 /// Incoming message.
 #[derive(Debug, Clone)]
-struct Incoming(Box<[u8]>);
+struct Incoming(Bytes);
 
 /// Receive incoming messages forwarding them through `sender`.
 ///
@@ -188,13 +189,13 @@ fn receive_incoming(
         }
 
         let message_size = message_size.try_into().map_err(io::Error::other)?;
-        let mut buf = vec![0; message_size];
+        let mut buf = BytesMut::zeroed(message_size);
 
         if let Break(result) = read_from_stream(&mut stream, &mut buf, &break_condition) {
             return result;
         }
 
-        let mut message = Incoming(buf.into_boxed_slice());
+        let mut message = Incoming(buf.into());
         let start = Instant::now();
         loop {
             match sender.send_timeout(message, config.send_interrupt) {
@@ -220,7 +221,7 @@ fn receive_incoming(
 #[derive(Debug, Clone)]
 enum Outgoing {
     /// Send bytes as a message.
-    Message(Box<[u8]>),
+    Message(Bytes),
     /// Kill the channel.
     Kill,
 }
@@ -301,7 +302,7 @@ impl OutgoingSender {
     ///
     /// # Errors
     /// If there are no receivers the message is returned.
-    pub fn send(&self, message: Box<[u8]>) -> Result<(), Box<[u8]>> {
+    pub fn send(&self, message: Bytes) -> Result<(), Bytes> {
         let mut message = Outgoing::Message(message);
         loop {
             match self.tx.send_timeout(message, self.timeout) {
@@ -331,7 +332,7 @@ impl OutgoingSender {
     ///
     /// # Errors
     /// If there are no receivers the message is returned.
-    pub async fn send_async(&self, message: Box<[u8]>) -> Result<(), Box<[u8]>> {
+    pub async fn send_async(&self, message: Bytes) -> Result<(), Bytes> {
         self.tx
             .send_async(Outgoing::Message(message))
             .await
@@ -380,7 +381,7 @@ pub struct IncomingReceiver {
 
 impl IncomingReceiver {
     /// Receive a message. None if channel is closed.
-    pub fn recv(&self) -> Option<Box<[u8]>> {
+    pub fn recv(&self) -> Option<Bytes> {
         loop {
             match self.rx.recv_timeout(self.timeout) {
                 Ok(Incoming(message)) => return Some(message),
@@ -397,7 +398,7 @@ impl IncomingReceiver {
     }
 
     /// Receive a message. None if channel is closed.
-    pub async fn recv_async(&self) -> Option<Box<[u8]>> {
+    pub async fn recv_async(&self) -> Option<Bytes> {
         let Incoming(message) = self.rx.recv_async().await.ok()?;
         Some(message)
     }
@@ -537,14 +538,14 @@ mod tests {
         outgoing.send("Hello there!".as_bytes().into()).unwrap();
 
         let message = incoming.recv().unwrap();
-        let message = String::from_utf8(message.into_vec()).unwrap();
+        let message = String::from_utf8(message.into()).unwrap();
 
         assert_str_eq!(message, "Hello there!");
 
         outgoing.send("Hello there2!".as_bytes().into()).unwrap();
 
         let message = incoming.recv().unwrap();
-        let message = String::from_utf8(message.into_vec()).unwrap();
+        let message = String::from_utf8(message.into()).unwrap();
 
         assert_str_eq!(message, "Hello there2!");
         drop((incoming, outgoing));
