@@ -35,8 +35,10 @@ pub enum StopReason {
 fn write_to_stream(
     stream: &mut UnixStream,
     mut buf: &[u8],
-    break_condition: &dyn Fn() -> bool,
+    write_timeout: Duration,
+    break_condition: Option<&dyn Fn() -> bool>,
 ) -> ControlFlow<Result<StopReason, io::Error>> {
+    let start = Instant::now();
     loop {
         if buf.is_empty() {
             break Continue(());
@@ -52,8 +54,13 @@ fn write_to_stream(
             Err(err) => match err.kind() {
                 // Timeout or interruption perform checks
                 ErrorKind::TimedOut | ErrorKind::Interrupted => {
-                    if break_condition() {
+                    if let Some(break_condition) = break_condition
+                        && break_condition()
+                    {
                         return Break(Ok(StopReason::Break));
+                    }
+                    if Instant::now() - start > write_timeout {
+                        return Break(Err(io::Error::other("stream considered abandoned")));
                     }
                 }
                 // Stream is not active.
@@ -69,17 +76,20 @@ fn write_to_stream(
 /// Write a message with size 0 to writer
 fn ping(
     stream: &mut UnixStream,
-    break_condition: &dyn Fn() -> bool,
+    write_timeout: Duration,
+    break_condition: Option<&dyn Fn() -> bool>,
 ) -> ControlFlow<Result<StopReason, io::Error>> {
-    write_to_stream(stream, &[], break_condition)
+    write_to_stream(stream, &[], write_timeout, break_condition)
 }
 
 /// Read a fixed size message from stream.
 fn read_from_stream(
     stream: &mut UnixStream,
     mut buf: &mut [u8],
-    break_condition: &dyn Fn() -> bool,
+    read_timeout: Duration,
+    break_condition: Option<&dyn Fn() -> bool>,
 ) -> ControlFlow<Result<StopReason, io::Error>> {
+    let start = Instant::now();
     loop {
         if buf.is_empty() {
             break Continue(());
@@ -95,8 +105,13 @@ fn read_from_stream(
             Err(err) => match err.kind() {
                 // Timeout or interruption perform checks
                 ErrorKind::TimedOut | ErrorKind::Interrupted => {
-                    if break_condition() {
+                    if let Some(break_condition) = break_condition
+                        && break_condition()
+                    {
                         return Break(Ok(StopReason::Break));
+                    }
+                    if Instant::now() - start > read_timeout {
+                        return Break(Err(io::Error::other("stream considered abandoned")));
                     }
                 }
                 // Stream is not active.
@@ -120,6 +135,12 @@ pub struct ChannelConfig {
     send_interrupt: Duration,
     /// Timeout between interrupts when receiving outgoing messages.
     receive_interrupt: Duration,
+    /// Timeout when writing to stream after which the stream is considered abandoned.
+    write_timeout: Duration,
+    /// Timeout when reading from a stream after which the stream is considered abandoned.
+    /// Write end should ping the stream at a lower rate (write_interrupt) to avoid this
+    /// when nothing is sent.
+    read_timeout: Duration,
     /// Timeout when forwarding incoming messages, when exceeded reading is stopped.
     send_timeout: Duration,
     /// Max received message size.
@@ -136,6 +157,8 @@ impl ChannelConfig {
             write_interrupt: Duration::from_millis(200),
             send_interrupt: Duration::from_millis(200),
             receive_interrupt: Duration::from_millis(200),
+            write_timeout: Duration::from_secs(5),
+            read_timeout: Duration::from_secs(5),
             send_timeout: Duration::from_secs(5),
             max_received_size: u64::from_be_bytes([0, 0, 0, 0, 255, 255, 255, 255]),
             max_sent_size: u64::from_be_bytes([0, 0, 0, 0, 255, 255, 255, 255]),
@@ -163,11 +186,14 @@ fn receive_incoming(
     config: &ChannelConfig,
 ) -> Result<StopReason, io::Error> {
     stream.set_read_timeout(Some(config.read_interrupt))?;
-    let break_condition = || sender.receiver_count() == 0;
+    let break_condition: &dyn Fn() -> bool = &|| sender.receiver_count() == 0;
+    let break_condition = Some(break_condition);
 
     let mut buf = [0u8; size_of::<u64>()];
     loop {
-        if let Break(result) = read_from_stream(&mut stream, &mut buf, &break_condition) {
+        if let Break(result) =
+            read_from_stream(&mut stream, &mut buf, config.read_timeout, break_condition)
+        {
             return result;
         }
 
@@ -191,7 +217,9 @@ fn receive_incoming(
         let message_size = message_size.try_into().map_err(io::Error::other)?;
         let mut buf = BytesMut::zeroed(message_size);
 
-        if let Break(result) = read_from_stream(&mut stream, &mut buf, &break_condition) {
+        if let Break(result) =
+            read_from_stream(&mut stream, &mut buf, config.read_timeout, break_condition)
+        {
             return result;
         }
 
@@ -236,7 +264,8 @@ fn send_outgoing(
     config: &ChannelConfig,
 ) -> Result<StopReason, io::Error> {
     stream.set_write_timeout(Some(config.write_interrupt))?;
-    let break_condition = || receiver.sender_count() == 0;
+    let break_condition: &dyn Fn() -> bool = &|| receiver.sender_count() == 0;
+    let break_condition = Some(break_condition);
 
     loop {
         let message = loop {
@@ -246,7 +275,8 @@ fn send_outgoing(
                     if receiver.sender_count() == 0 {
                         return Ok(StopReason::Break);
                     }
-                    if let Break(result) = ping(&mut stream, &break_condition) {
+                    if let Break(result) = ping(&mut stream, config.write_timeout, break_condition)
+                    {
                         return result;
                     }
                 }
@@ -263,7 +293,9 @@ fn send_outgoing(
                 }
 
                 let buf = message_size.to_le_bytes();
-                if let Break(result) = write_to_stream(&mut stream, &buf, &break_condition) {
+                if let Break(result) =
+                    write_to_stream(&mut stream, &buf, config.write_timeout, break_condition)
+                {
                     return result;
                 }
 
@@ -272,13 +304,17 @@ fn send_outgoing(
                     continue;
                 }
 
-                if let Break(result) = write_to_stream(&mut stream, &message, &break_condition) {
+                if let Break(result) =
+                    write_to_stream(&mut stream, &message, config.write_timeout, break_condition)
+                {
                     return result;
                 }
             }
             Outgoing::Kill => {
                 let message = &u64::MAX.to_le_bytes();
-                if let Break(result) = write_to_stream(&mut stream, message, &break_condition) {
+                if let Break(result) =
+                    write_to_stream(&mut stream, message, config.write_timeout, break_condition)
+                {
                     return result;
                 }
                 // Exit after sending kill command.
