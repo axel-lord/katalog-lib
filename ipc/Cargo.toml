@@ -11,6 +11,7 @@ flume = "0.12.0"
 futures-util = { version = "0.3.34", default-features = false, features = ["async-await", "std", "async-await-macro"] }
 katalog-lib-timeout = { version = "0.2.0", path = "../timeout" }
 log = "0.4.35"
+rustc-hash = "2.1.4"
 smol = "2.0.2"
 thiserror = "2.0.21"
 
