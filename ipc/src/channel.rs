@@ -367,8 +367,6 @@ async fn send_outgoing(
 pub struct OutgoingSender {
     /// Message sender.
     tx: ::flume::Sender<Outgoing>,
-    /// Timeout to use.
-    timeout: Duration,
 }
 
 impl OutgoingSender {
@@ -376,26 +374,21 @@ impl OutgoingSender {
     ///
     /// # Errors
     /// If there are no receivers the message is returned.
-    pub fn send(&self, message: Bytes) -> Result<(), Bytes> {
-        let mut message = Outgoing::Message(message);
+    pub fn send_blocking(&self, message: Bytes, timeout: Duration) -> Result<(), Bytes> {
         loop {
-            match self.tx.send_timeout(message, self.timeout) {
+            match self
+                .tx
+                .send_timeout(Outgoing::Message(message.clone()), timeout)
+            {
                 Ok(_) => return Ok(()),
                 Err(err) => match err {
-                    SendTimeoutError::Timeout(msg) => {
+                    SendTimeoutError::Timeout(_msg) => {
                         if self.tx.receiver_count() == 0 {
-                            let Outgoing::Message(msg) = msg else {
-                                unreachable!()
-                            };
-                            return Err(msg);
+                            return Err(message);
                         }
-                        message = msg;
                     }
-                    SendTimeoutError::Disconnected(msg) => {
-                        let Outgoing::Message(msg) = msg else {
-                            unreachable!()
-                        };
-                        return Err(msg);
+                    SendTimeoutError::Disconnected(_msg) => {
+                        return Err(message);
                     }
                 },
             }
@@ -406,24 +399,18 @@ impl OutgoingSender {
     ///
     /// # Errors
     /// If there are no receivers the message is returned.
-    pub async fn send_async(&self, message: Bytes) -> Result<(), Bytes> {
+    pub async fn send(&self, message: Bytes) -> Result<(), Bytes> {
         self.tx
-            .send_async(Outgoing::Message(message))
+            .send_async(Outgoing::Message(message.clone()))
             .await
-            .map_err(|err| {
-                let Outgoing::Message(message) = err.into_inner() else {
-                    unreachable!()
-                };
-
-                message
-            })
+            .map_err(|_err| message)
     }
 
     /// Send a kill message to the channel.
     /// If the message can be sent true is returned.
-    pub fn kill_channel(&self) -> bool {
+    pub fn kill_channel_blocking(&self, timeout: Duration) -> bool {
         loop {
-            match self.tx.send_timeout(Outgoing::Kill, self.timeout) {
+            match self.tx.send_timeout(Outgoing::Kill, timeout) {
                 Ok(_) => return true,
                 Err(err) => match err {
                     SendTimeoutError::Timeout(_) => {
@@ -439,7 +426,7 @@ impl OutgoingSender {
 
     /// Send a kill message to the channel.
     /// If the message can be sent true is returned.
-    pub async fn kill_channel_async(&self) -> bool {
+    pub async fn kill_channel(&self) -> bool {
         self.tx.send_async(Outgoing::Kill).await.is_ok()
     }
 }
@@ -449,15 +436,13 @@ impl OutgoingSender {
 pub struct IncomingReceiver {
     /// Message receiver.
     rx: ::flume::Receiver<Incoming>,
-    /// Timeout to use.
-    timeout: Duration,
 }
 
 impl IncomingReceiver {
     /// Receive a message. None if channel is closed.
-    pub fn recv(&self) -> Option<Bytes> {
+    pub fn recv_blocking(&self, timeout: Duration) -> Option<Bytes> {
         loop {
-            match self.rx.recv_timeout(self.timeout) {
+            match self.rx.recv_timeout(timeout) {
                 Ok(Incoming(message)) => return Some(message),
                 Err(err) => match err {
                     RecvTimeoutError::Timeout => {
@@ -472,7 +457,7 @@ impl IncomingReceiver {
     }
 
     /// Receive a message. None if channel is closed.
-    pub async fn recv_async(&self) -> Option<Bytes> {
+    pub async fn recv(&self) -> Option<Bytes> {
         let Incoming(message) = self.rx.recv_async().await.ok()?;
         Some(message)
     }
@@ -488,48 +473,32 @@ pub struct ChannelResult {
 }
 
 /// Create a channel with unbounded intra-process senders and receivers.
-///
-/// # Errors
-/// If the receiver or sender thread cannot be spawned. Or it the unix stream cannot be cloned.
 pub fn unbounded(
     stream: UnixStream,
-) -> Result<
+) -> (
+    impl Future<Output = ChannelResult>,
+    OutgoingSender,
+    IncomingReceiver,
+) {
+    let (tx, outgoing_receiver) = ::flume::unbounded();
+    let (incoming_sender, rx) = ::flume::unbounded();
+
     (
-        impl Future<Output = ChannelResult>,
-        OutgoingSender,
-        IncomingReceiver,
-    ),
-    io::Error,
-> {
-    let (tx, out_rx) = ::flume::unbounded();
-    let (in_tx, rx) = ::flume::unbounded();
-
-    // TODO: Timeouts by config.
-    let tx = OutgoingSender {
-        tx,
-        timeout: Duration::from_millis(200),
-    };
-    let rx = IncomingReceiver {
-        rx,
-        timeout: Duration::from_millis(200),
-    };
-
-    Ok((
         async move {
             let config = ChannelConfig::new();
             let receiver_stream = stream.clone();
             let writer_stream = stream;
-            let recv = receive_incoming(in_tx, receiver_stream, &config);
-            let send = send_outgoing(out_rx, writer_stream, &config);
+            let recv = receive_incoming(incoming_sender, receiver_stream, &config);
+            let send = send_outgoing(outgoing_receiver, writer_stream, &config);
             let (read_incoming, write_outgoing) = ::smol::future::zip(recv, send).await;
             ChannelResult {
                 read_incoming,
                 write_outgoing,
             }
         },
-        tx,
-        rx,
-    ))
+        OutgoingSender { tx },
+        IncomingReceiver { rx },
+    )
 }
 
 #[cfg(test)]
@@ -553,8 +522,8 @@ mod tests {
         init_log();
         let (stream_a, stream_b) = UnixStream::pair().unwrap();
 
-        let (channel_a, outgoing, _) = unbounded(stream_a).unwrap();
-        let (channel_b, _, incoming) = unbounded(stream_b).unwrap();
+        let (channel_a, outgoing, _) = unbounded(stream_a);
+        let (channel_b, _, incoming) = unbounded(stream_b);
 
         let executor = ::smol::LocalExecutor::new();
 
@@ -563,21 +532,21 @@ mod tests {
             let mut task_b = executor.spawn(channel_b).fuse();
 
             outgoing
-                .send_async("Hello there!".as_bytes().into())
+                .send("Hello there!".as_bytes().into())
                 .await
                 .unwrap();
 
-            let message = incoming.recv_async().await.unwrap();
+            let message = incoming.recv().await.unwrap();
             let message = String::from_utf8(message.into()).unwrap();
 
             assert_str_eq!(message, "Hello there!");
 
             outgoing
-                .send_async("Hello there2!".as_bytes().into())
+                .send("Hello there2!".as_bytes().into())
                 .await
                 .unwrap();
 
-            let message = incoming.recv_async().await.unwrap();
+            let message = incoming.recv().await.unwrap();
             let message = String::from_utf8(message.into()).unwrap();
 
             assert_str_eq!(message, "Hello there2!");
