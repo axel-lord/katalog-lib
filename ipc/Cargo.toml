@@ -8,7 +8,8 @@ version.workspace = true
 [dependencies]
 bytes = "1.12.2"
 flume = "0.12.0"
-futures = "0.3.34"
+futures-util = { version = "0.3.34", default-features = false, features = ["async-await", "std", "async-await-macro"] }
+katalog-lib-timeout = { version = "0.2.0", path = "../timeout" }
 log = "0.4.35"
 smol = "2.0.2"
 thiserror = "2.0.21"

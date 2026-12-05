@@ -1,6 +1,6 @@
 [workspace]
 members = ["ipc",
-	"katalog-lib",
+	"katalog-lib", "timeout",
 ]
 resolver = "2"
 default-members = ["katalog-lib"]
