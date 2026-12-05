@@ -1,0 +1,13 @@
+[package]
+name = "katalog-lib-timeout"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+async-io = "2.6.0"
+futures-util = { version = "0.3.34", default-features = false, features = ["async-await", "std", "async-await-macro"] }
+
+[lints]
+workspace = true

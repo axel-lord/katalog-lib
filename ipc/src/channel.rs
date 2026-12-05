@@ -5,16 +5,18 @@ use ::core::{
     time::Duration,
 };
 use ::std::{
-    io::{self, ErrorKind, Read, Write},
-    os::unix::net::UnixStream,
-    sync::Arc,
+    io::{self, ErrorKind},
     time::Instant,
 };
 
 use ::bytes::{Bytes, BytesMut};
 use ::flume::{RecvTimeoutError, SendTimeoutError};
-use ::futures::FutureExt;
-use ::smol::Timer;
+use ::futures_util::FutureExt as _;
+use ::katalog_lib_timeout::Timeout;
+use ::smol::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::unix::UnixStream,
+};
 
 /// Reason reading/writing from/to a stream stopped, not
 /// including errors.
@@ -32,93 +34,86 @@ pub enum StopReason {
 ///
 /// A break return value indicates nothing more may be written
 /// to stream and may contain an error as a reason.
-fn write_to_stream(
+async fn write_to_stream(
     stream: &mut UnixStream,
-    mut buf: &[u8],
+    buf: &[u8],
     write_timeout: Duration,
-    break_condition: Option<&dyn Fn() -> bool>,
+    write_interrupt: Duration,
+    break_condition: Option<&(dyn Sync + Fn() -> bool)>,
 ) -> ControlFlow<Result<StopReason, io::Error>> {
     let start = Instant::now();
+    if buf.is_empty() {
+        return Continue(());
+    }
+    let mut write_all = stream.write_all(buf).fuse();
     loop {
-        if buf.is_empty() {
-            break Continue(());
-        }
-        match stream.write(buf) {
-            Ok(n) => {
-                // Stream not active.
-                if n == 0 {
-                    return Break(Ok(StopReason::Eof));
+        match Timeout::with_future(write_interrupt, &mut write_all).await {
+            Timeout::Timeout => {
+                if let Some(break_condition) = break_condition
+                    && break_condition()
+                {
+                    return Break(Ok(StopReason::Break));
                 }
-                buf = &buf[n..];
+                if Instant::now() - start > write_timeout {
+                    return Break(Err(io::Error::other("stream considered abandoned")));
+                }
             }
-            Err(err) => match err.kind() {
-                // Timeout or interruption perform checks
-                ErrorKind::TimedOut | ErrorKind::Interrupted => {
-                    if let Some(break_condition) = break_condition
-                        && break_condition()
-                    {
-                        return Break(Ok(StopReason::Break));
+            Timeout::Value(result) => match result {
+                Ok(_) => return Continue(()),
+                Err(err) => match err.kind() {
+                    ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof => {
+                        return Break(Ok(StopReason::Eof));
                     }
-                    if Instant::now() - start > write_timeout {
-                        return Break(Err(io::Error::other("stream considered abandoned")));
-                    }
-                }
-                // Stream is not active.
-                ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof => {
-                    return Break(Ok(StopReason::Eof));
-                }
-                _ => return Break(Err(err)),
+                    _ => return Break(Err(err)),
+                },
             },
         }
     }
 }
 
 /// Write a message with size 0 to writer
-fn ping(
+async fn ping(
     stream: &mut UnixStream,
     write_timeout: Duration,
-    break_condition: Option<&dyn Fn() -> bool>,
+    write_interrupt: Duration,
+    break_condition: Option<&(dyn Sync + Fn() -> bool)>,
 ) -> ControlFlow<Result<StopReason, io::Error>> {
-    write_to_stream(stream, &[], write_timeout, break_condition)
+    write_to_stream(stream, &[], write_timeout, write_interrupt, break_condition).await
 }
 
 /// Read a fixed size message from stream.
-fn read_from_stream(
+async fn read_from_stream(
     stream: &mut UnixStream,
-    mut buf: &mut [u8],
+    buf: &mut [u8],
     read_timeout: Duration,
-    break_condition: Option<&dyn Fn() -> bool>,
+    read_interrupt: Duration,
+    break_condition: Option<&(dyn Sync + Fn() -> bool)>,
 ) -> ControlFlow<Result<StopReason, io::Error>> {
     let start = Instant::now();
+    if buf.is_empty() {
+        return Continue(());
+    }
+    let mut read_exact = stream.read_exact(buf).fuse();
     loop {
-        if buf.is_empty() {
-            break Continue(());
-        }
-        match stream.read(buf) {
-            Ok(n) => {
-                // Stream not active.
-                if n == 0 {
-                    return Break(Ok(StopReason::Eof));
+        match Timeout::with_future(read_interrupt, &mut read_exact).await {
+            Timeout::Timeout => {
+                if let Some(break_condition) = break_condition
+                    && break_condition()
+                {
+                    return Break(Ok(StopReason::Break));
                 }
-                buf = &mut buf[n..];
+                if Instant::now() - start > read_timeout {
+                    return Break(Err(io::Error::other("stream considered abandoned")));
+                }
             }
-            Err(err) => match err.kind() {
-                // Timeout or interruption perform checks
-                ErrorKind::TimedOut | ErrorKind::Interrupted => {
-                    if let Some(break_condition) = break_condition
-                        && break_condition()
-                    {
-                        return Break(Ok(StopReason::Break));
+            Timeout::Value(result) => match result {
+                Ok(_) => return Continue(()),
+                Err(err) => match err.kind() {
+                    ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof => {
+                        return Break(Ok(StopReason::Eof));
                     }
-                    if Instant::now() - start > read_timeout {
-                        return Break(Err(io::Error::other("stream considered abandoned")));
-                    }
-                }
-                // Stream is not active.
-                ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof => {
-                    return Break(Ok(StopReason::Eof));
-                }
-                _ => return Break(Err(err)),
+                    _ => return Break(Err(err)),
+                },
             },
         }
     }
@@ -180,19 +175,24 @@ struct Incoming(Bytes);
 ///
 /// # Errors
 /// If the received message is too large, or an io error occurs on the stream.
-fn receive_incoming(
+async fn receive_incoming(
     sender: ::flume::Sender<Incoming>,
     mut stream: UnixStream,
     config: &ChannelConfig,
 ) -> Result<StopReason, io::Error> {
-    stream.set_read_timeout(Some(config.read_interrupt))?;
-    let break_condition: &dyn Fn() -> bool = &|| sender.receiver_count() == 0;
+    let break_condition: &(dyn Sync + Fn() -> bool) = &|| sender.receiver_count() == 0;
     let break_condition = Some(break_condition);
 
     let mut buf = [0u8; size_of::<u64>()];
     loop {
-        if let Break(result) =
-            read_from_stream(&mut stream, &mut buf, config.read_timeout, break_condition)
+        if let Break(result) = read_from_stream(
+            &mut stream,
+            &mut buf,
+            config.read_timeout,
+            config.read_interrupt,
+            break_condition,
+        )
+        .await
         {
             return result;
         }
@@ -217,29 +217,37 @@ fn receive_incoming(
         let message_size = message_size.try_into().map_err(io::Error::other)?;
         let mut buf = BytesMut::zeroed(message_size);
 
-        if let Break(result) =
-            read_from_stream(&mut stream, &mut buf, config.read_timeout, break_condition)
+        if let Break(result) = read_from_stream(
+            &mut stream,
+            &mut buf,
+            config.read_timeout,
+            config.read_interrupt,
+            break_condition,
+        )
+        .await
         {
             return result;
         }
 
-        let mut message = Incoming(buf.into());
         let start = Instant::now();
+        let mut send = sender.send_async(Incoming(buf.into()));
         loop {
-            match sender.send_timeout(message, config.send_interrupt) {
-                Ok(()) => break,
-                Err(err) => {
+            match Timeout::with_future(config.send_interrupt, &mut send).await {
+                Timeout::Timeout => {
                     if sender.receiver_count() == 0 {
-                        return Ok(StopReason::Eof);
+                        return Ok(StopReason::Break);
                     }
-                    if Instant::now().duration_since(start) > config.send_timeout {
+                    if Instant::now() - start > config.send_timeout {
                         return Err(io::Error::other(format!(
                             "maximum send timeout of {}ms exceeded",
                             config.send_timeout.as_millis()
                         )));
                     }
-                    message = err.into_inner();
                 }
+                Timeout::Value(result) => match result {
+                    Ok(_) => break,
+                    Err(_) => return Ok(StopReason::Break),
+                },
             }
         }
     }
@@ -258,28 +266,37 @@ enum Outgoing {
 ///
 /// # Errors
 /// If the message to send is too large, or an io error occurs on the stream.
-fn send_outgoing(
+async fn send_outgoing(
     receiver: ::flume::Receiver<Outgoing>,
     mut stream: UnixStream,
     config: &ChannelConfig,
 ) -> Result<StopReason, io::Error> {
-    stream.set_write_timeout(Some(config.write_interrupt))?;
-    let break_condition: &dyn Fn() -> bool = &|| receiver.sender_count() == 0;
+    let break_condition: &(dyn Sync + Fn() -> bool) = &|| receiver.sender_count() == 0;
     let break_condition = Some(break_condition);
 
     loop {
+        let mut recv = receiver.recv_async();
         let message = loop {
-            match receiver.recv_timeout(config.receive_interrupt) {
-                Ok(message) => break message,
-                Err(_err) => {
+            match Timeout::with_future(config.receive_interrupt, &mut recv).await {
+                Timeout::Timeout => {
                     if receiver.sender_count() == 0 {
                         return Ok(StopReason::Break);
                     }
-                    if let Break(result) = ping(&mut stream, config.write_timeout, break_condition)
+                    if let Break(result) = ping(
+                        &mut stream,
+                        config.write_timeout,
+                        config.write_interrupt,
+                        break_condition,
+                    )
+                    .await
                     {
                         return result;
                     }
                 }
+                Timeout::Value(result) => match result {
+                    Ok(message) => break message,
+                    Err(_) => return Ok(StopReason::Break),
+                },
             }
         };
 
@@ -293,8 +310,14 @@ fn send_outgoing(
                 }
 
                 let buf = message_size.to_le_bytes();
-                if let Break(result) =
-                    write_to_stream(&mut stream, &buf, config.write_timeout, break_condition)
+                if let Break(result) = write_to_stream(
+                    &mut stream,
+                    &buf,
+                    config.write_timeout,
+                    config.write_interrupt,
+                    break_condition,
+                )
+                .await
                 {
                     return result;
                 }
@@ -304,16 +327,28 @@ fn send_outgoing(
                     continue;
                 }
 
-                if let Break(result) =
-                    write_to_stream(&mut stream, &message, config.write_timeout, break_condition)
+                if let Break(result) = write_to_stream(
+                    &mut stream,
+                    &message,
+                    config.write_timeout,
+                    config.write_interrupt,
+                    break_condition,
+                )
+                .await
                 {
                     return result;
                 }
             }
             Outgoing::Kill => {
                 let message = &u64::MAX.to_le_bytes();
-                if let Break(result) =
-                    write_to_stream(&mut stream, message, config.write_timeout, break_condition)
+                if let Break(result) = write_to_stream(
+                    &mut stream,
+                    message,
+                    config.write_timeout,
+                    config.write_interrupt,
+                    break_condition,
+                )
+                .await
                 {
                     return result;
                 }
@@ -449,103 +484,49 @@ pub struct ChannelResult {
     pub write_outgoing: Result<StopReason, io::Error>,
 }
 
-impl ChannelResult {
-    /// Create an empty channel result.
-    /// Fields are set to ok with a stop-reason of break.
-    const fn empty_val() -> Self {
-        ChannelResult {
-            read_incoming: Ok(StopReason::Break),
-            write_outgoing: Ok(StopReason::Break),
-        }
-    }
-}
+/// Create a channel with unbounded intra-process senders and receivers.
+///
+/// # Errors
+/// If the receiver or sender thread cannot be spawned. Or it the unix stream cannot be cloned.
+pub fn unbounded(
+    stream: UnixStream,
+) -> Result<
+    (
+        impl Future<Output = ChannelResult>,
+        OutgoingSender,
+        IncomingReceiver,
+    ),
+    io::Error,
+> {
+    let (tx, out_rx) = ::flume::unbounded();
+    let (in_tx, rx) = ::flume::unbounded();
 
-/// Channel handle.
-#[derive(Debug)]
-pub struct Channel {
-    /// Result mutex, channel is finished when available..
-    result: Arc<::smol::lock::Mutex<ChannelResult>>,
-}
+    // TODO: Timeouts by config.
+    let tx = OutgoingSender {
+        tx,
+        timeout: Duration::from_millis(200),
+    };
+    let rx = IncomingReceiver {
+        rx,
+        timeout: Duration::from_millis(200),
+    };
 
-impl Channel {
-    /// Create a channel with unbounded intra-process senders and receivers.
-    ///
-    /// # Errors
-    /// If the receiver or sender thread cannot be spawned. Or it the unix stream cannot be cloned.
-    pub fn unbounded(
-        stream: UnixStream,
-    ) -> Result<(Self, OutgoingSender, IncomingReceiver), io::Error> {
-        let (tx, out_rx) = ::flume::unbounded();
-        let (in_tx, rx) = ::flume::unbounded();
-
-        // TODO: Timeouts by config.
-        let tx = OutgoingSender {
-            tx,
-            timeout: Duration::from_millis(200),
-        };
-        let rx = IncomingReceiver {
-            rx,
-            timeout: Duration::from_millis(200),
-        };
-
-        let result = Arc::new(::smol::lock::Mutex::new(ChannelResult::empty_val()));
-
-        let config = Arc::new(ChannelConfig::new());
-
-        let receiver_stream = stream.try_clone()?;
-        let receiver_config = Arc::clone(&config);
-
-        let receiver_handle = ::std::thread::Builder::new()
-            .name("ipc-receiver".into())
-            .spawn(move || receive_incoming(in_tx, receiver_stream, &receiver_config))?;
-
-        let writer_stream = stream;
-        let writer_config = config;
-
-        let mut lock = result
-            .try_lock_arc()
-            .ok_or_else(|| io::Error::other("failed to aquire result lock"))?;
-
-        ::std::thread::Builder::new()
-            .name("ipc-sender".into())
-            .spawn(move || {
-                let write_outgoing = send_outgoing(out_rx, writer_stream, &writer_config);
-                match receiver_handle.join() {
-                    Ok(read_incoming) => {
-                        *lock = ChannelResult {
-                            read_incoming,
-                            write_outgoing,
-                        }
-                    }
-                    Err(payload) => ::std::panic::resume_unwind(payload),
-                }
-            })?;
-
-        let channel = Channel { result };
-
-        Ok((channel, tx, rx))
-    }
-
-    /// Wait for channels to close by themselves and get results.
-    pub fn join(self) -> ChannelResult {
-        let mut lock = self.result.lock_blocking();
-        ::core::mem::replace(&mut lock, ChannelResult::empty_val())
-    }
-
-    /// Wait for channels to close by themselves and get results.
-    pub async fn join_async(self) -> ChannelResult {
-        let mut lock = self.result.lock().await;
-        ::core::mem::replace(&mut lock, ChannelResult::empty_val())
-    }
-
-    /// Wait for channels to close or timeout. If the timeout is reached
-    /// None is returned.
-    pub fn join_timeout(self, timeout: Duration) -> Option<ChannelResult> {
-        ::smol::block_on(::smol::future::or(
-            self.join_async().map(Some),
-            Timer::after(timeout).map(|_| None),
-        ))
-    }
+    Ok((
+        async move {
+            let config = ChannelConfig::new();
+            let receiver_stream = stream.clone();
+            let writer_stream = stream;
+            let recv = receive_incoming(in_tx, receiver_stream, &config);
+            let send = send_outgoing(out_rx, writer_stream, &config);
+            let (read_incoming, write_outgoing) = ::smol::future::zip(recv, send).await;
+            ChannelResult {
+                read_incoming,
+                write_outgoing,
+            }
+        },
+        tx,
+        rx,
+    ))
 }
 
 #[cfg(test)]
@@ -569,25 +550,43 @@ mod tests {
         init_log();
         let (stream_a, stream_b) = UnixStream::pair().unwrap();
 
-        let (channel_a, outgoing, _) = Channel::unbounded(stream_a).unwrap();
-        let (channel_b, _, incoming) = Channel::unbounded(stream_b).unwrap();
-        outgoing.send("Hello there!".as_bytes().into()).unwrap();
+        let (channel_a, outgoing, _) = unbounded(stream_a).unwrap();
+        let (channel_b, _, incoming) = unbounded(stream_b).unwrap();
 
-        let message = incoming.recv().unwrap();
-        let message = String::from_utf8(message.into()).unwrap();
+        let executor = ::smol::LocalExecutor::new();
 
-        assert_str_eq!(message, "Hello there!");
+        ::smol::block_on(executor.run(async {
+            let mut task_a = executor.spawn(channel_a).fuse();
+            let mut task_b = executor.spawn(channel_b).fuse();
 
-        outgoing.send("Hello there2!".as_bytes().into()).unwrap();
+            outgoing
+                .send_async("Hello there!".as_bytes().into())
+                .await
+                .unwrap();
 
-        let message = incoming.recv().unwrap();
-        let message = String::from_utf8(message.into()).unwrap();
+            let message = incoming.recv_async().await.unwrap();
+            let message = String::from_utf8(message.into()).unwrap();
 
-        assert_str_eq!(message, "Hello there2!");
-        drop((incoming, outgoing));
-        ::log::info!("waiting for stop");
+            assert_str_eq!(message, "Hello there!");
 
-        channel_a.join_timeout(Duration::from_secs(5)).unwrap();
-        channel_b.join_timeout(Duration::from_secs(5)).unwrap();
+            outgoing
+                .send_async("Hello there2!".as_bytes().into())
+                .await
+                .unwrap();
+
+            let message = incoming.recv_async().await.unwrap();
+            let message = String::from_utf8(message.into()).unwrap();
+
+            assert_str_eq!(message, "Hello there2!");
+            drop((incoming, outgoing));
+            ::log::info!("waiting for stop");
+
+            Timeout::with_future(Duration::from_secs(5), &mut task_a)
+                .await
+                .unwrap();
+            Timeout::with_future(Duration::from_secs(5), &mut task_b)
+                .await
+                .unwrap();
+        }));
     }
 }
