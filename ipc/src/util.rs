@@ -34,7 +34,7 @@ pub enum KeyExtractionError {
 pub type KeySize = u16;
 
 /// Integer used for message size.
-pub type MessageSize = u128;
+pub type MessageSize = u64;
 
 /// From a message prefixed by the key, extract
 /// the key and remaining message.
