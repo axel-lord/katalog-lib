@@ -18,6 +18,8 @@ use ::smol::{
     net::unix::UnixStream,
 };
 
+use crate::util::MessageSize;
+
 /// Reason reading/writing from/to a stream stopped, not
 /// including errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -139,9 +141,9 @@ pub struct ChannelConfig {
     /// Timeout when forwarding incoming messages, when exceeded reading is stopped.
     send_timeout: Duration,
     /// Max received message size.
-    max_received_size: u64,
+    max_received_size: MessageSize,
     /// Max sent message size.
-    max_sent_size: u64,
+    max_sent_size: MessageSize,
 }
 
 impl ChannelConfig {
@@ -155,8 +157,8 @@ impl ChannelConfig {
             write_timeout: Duration::from_secs(5),
             read_timeout: Duration::from_secs(5),
             send_timeout: Duration::from_secs(5),
-            max_received_size: u64::from_be_bytes([0, 0, 0, 0, 255, 255, 255, 255]),
-            max_sent_size: u64::from_be_bytes([0, 0, 0, 0, 255, 255, 255, 255]),
+            max_received_size: 4_294_967_295,
+            max_sent_size: 4_294_967_295,
         }
     }
 }
@@ -183,7 +185,7 @@ async fn receive_incoming(
     let break_condition: &(dyn Sync + Fn() -> bool) = &|| sender.receiver_count() == 0;
     let break_condition = Some(break_condition);
 
-    let mut buf = [0u8; size_of::<u64>()];
+    let mut buf = [0u8; size_of::<MessageSize>()];
     loop {
         if let Break(result) = read_from_stream(
             &mut stream,
@@ -197,10 +199,10 @@ async fn receive_incoming(
             return result;
         }
 
-        let message_size = u64::from_le_bytes(buf);
+        let message_size = MessageSize::from_le_bytes(buf);
 
         // Stop message magic number.
-        if message_size == u64::MAX {
+        if message_size == MessageSize::MAX {
             return Ok(StopReason::Break);
         }
 
@@ -302,7 +304,8 @@ async fn send_outgoing(
 
         match message {
             Outgoing::Message(message) => {
-                let message_size: u64 = message.len().try_into().map_err(io::Error::other)?;
+                let message_size: MessageSize =
+                    message.len().try_into().map_err(io::Error::other)?;
 
                 // Reject large messages.
                 if message_size > config.max_sent_size {
@@ -340,7 +343,7 @@ async fn send_outgoing(
                 }
             }
             Outgoing::Kill => {
-                let message = &u64::MAX.to_le_bytes();
+                let message = &MessageSize::MAX.to_le_bytes();
                 if let Break(result) = write_to_stream(
                     &mut stream,
                     message,
