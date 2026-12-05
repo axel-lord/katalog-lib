@@ -23,7 +23,7 @@ use crate::util::MessageSize;
 /// Reason reading/writing from/to a stream stopped, not
 /// including errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum StopReason {
+pub enum Stop {
     /// The stream reading/writing stopped due to a break condition.
     /// Likely missing channel receivers/transmitters.
     Break,
@@ -42,7 +42,7 @@ async fn write_to_stream(
     write_timeout: Duration,
     write_interrupt: Duration,
     break_condition: Option<&(dyn Sync + Fn() -> bool)>,
-) -> ControlFlow<Result<StopReason, io::Error>> {
+) -> ControlFlow<Result<Stop, io::Error>> {
     let start = Instant::now();
     if buf.is_empty() {
         return Continue(());
@@ -54,7 +54,7 @@ async fn write_to_stream(
                 if let Some(break_condition) = break_condition
                     && break_condition()
                 {
-                    return Break(Ok(StopReason::Break));
+                    return Break(Ok(Stop::Break));
                 }
                 if Instant::now() - start > write_timeout {
                     return Break(Err(io::Error::other("stream considered abandoned")));
@@ -64,7 +64,7 @@ async fn write_to_stream(
                 Ok(_) => return Continue(()),
                 Err(err) => match err.kind() {
                     ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof => {
-                        return Break(Ok(StopReason::Eof));
+                        return Break(Ok(Stop::Eof));
                     }
                     _ => return Break(Err(err)),
                 },
@@ -79,7 +79,7 @@ async fn ping(
     write_timeout: Duration,
     write_interrupt: Duration,
     break_condition: Option<&(dyn Sync + Fn() -> bool)>,
-) -> ControlFlow<Result<StopReason, io::Error>> {
+) -> ControlFlow<Result<Stop, io::Error>> {
     write_to_stream(stream, &[], write_timeout, write_interrupt, break_condition).await
 }
 
@@ -90,7 +90,7 @@ async fn read_from_stream(
     read_timeout: Duration,
     read_interrupt: Duration,
     break_condition: Option<&(dyn Sync + Fn() -> bool)>,
-) -> ControlFlow<Result<StopReason, io::Error>> {
+) -> ControlFlow<Result<Stop, io::Error>> {
     let start = Instant::now();
     if buf.is_empty() {
         return Continue(());
@@ -102,7 +102,7 @@ async fn read_from_stream(
                 if let Some(break_condition) = break_condition
                     && break_condition()
                 {
-                    return Break(Ok(StopReason::Break));
+                    return Break(Ok(Stop::Break));
                 }
                 if Instant::now() - start > read_timeout {
                     return Break(Err(io::Error::other("stream considered abandoned")));
@@ -112,7 +112,7 @@ async fn read_from_stream(
                 Ok(_) => return Continue(()),
                 Err(err) => match err.kind() {
                     ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof => {
-                        return Break(Ok(StopReason::Eof));
+                        return Break(Ok(Stop::Eof));
                     }
                     _ => return Break(Err(err)),
                 },
@@ -181,7 +181,7 @@ async fn receive_incoming(
     sender: ::flume::Sender<Incoming>,
     mut stream: UnixStream,
     config: &ChannelConfig,
-) -> Result<StopReason, io::Error> {
+) -> Result<Stop, io::Error> {
     let break_condition: &(dyn Sync + Fn() -> bool) = &|| sender.receiver_count() == 0;
     let break_condition = Some(break_condition);
 
@@ -203,7 +203,7 @@ async fn receive_incoming(
 
         // Stop message magic number.
         if message_size == MessageSize::MAX {
-            return Ok(StopReason::Break);
+            return Ok(Stop::Break);
         }
 
         // Reject large messages.
@@ -237,7 +237,7 @@ async fn receive_incoming(
             match Timeout::with_future(config.send_interrupt, &mut send).await {
                 Timeout::Timeout => {
                     if sender.receiver_count() == 0 {
-                        return Ok(StopReason::Break);
+                        return Ok(Stop::Break);
                     }
                     if Instant::now() - start > config.send_timeout {
                         return Err(io::Error::other(format!(
@@ -248,7 +248,7 @@ async fn receive_incoming(
                 }
                 Timeout::Value(result) => match result {
                     Ok(_) => break,
-                    Err(_) => return Ok(StopReason::Break),
+                    Err(_) => return Ok(Stop::Break),
                 },
             }
         }
@@ -272,7 +272,7 @@ async fn send_outgoing(
     receiver: ::flume::Receiver<Outgoing>,
     mut stream: UnixStream,
     config: &ChannelConfig,
-) -> Result<StopReason, io::Error> {
+) -> Result<Stop, io::Error> {
     let break_condition: &(dyn Sync + Fn() -> bool) = &|| receiver.sender_count() == 0;
     let break_condition = Some(break_condition);
 
@@ -282,7 +282,7 @@ async fn send_outgoing(
             match Timeout::with_future(config.receive_interrupt, &mut recv).await {
                 Timeout::Timeout => {
                     if receiver.sender_count() == 0 {
-                        return Ok(StopReason::Break);
+                        return Ok(Stop::Break);
                     }
                     if let Break(result) = ping(
                         &mut stream,
@@ -297,7 +297,7 @@ async fn send_outgoing(
                 }
                 Timeout::Value(result) => match result {
                     Ok(message) => break message,
-                    Err(_) => return Ok(StopReason::Break),
+                    Err(_) => return Ok(Stop::Break),
                 },
             }
         };
@@ -356,7 +356,7 @@ async fn send_outgoing(
                     return result;
                 }
                 // Exit after sending kill command.
-                return Ok(StopReason::Break);
+                return Ok(Stop::Break);
             }
         }
     }
@@ -482,9 +482,9 @@ impl IncomingReceiver {
 #[derive(Debug)]
 pub struct ChannelResult {
     /// Result for reader end.
-    pub read_incoming: Result<StopReason, io::Error>,
+    pub read_incoming: Result<Stop, io::Error>,
     /// Result for writer end.
-    pub write_outgoing: Result<StopReason, io::Error>,
+    pub write_outgoing: Result<Stop, io::Error>,
 }
 
 /// Create a channel with unbounded intra-process senders and receivers.
