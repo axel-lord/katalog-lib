@@ -7,8 +7,28 @@ use ::bytes::Bytes;
 use ::rustc_hash::FxHashMap;
 use ::smol::lock::RwLock;
 
-/// Alias for type of handler function.
-type HandlerFn = Arc<dyn 'static + Fn(Bytes) -> Box<dyn Future<Output = ()>>>;
+use crate::channel::WeakOutgoingSender;
+
+// Alias for type of handler function.
+// type HandlerFn = Arc<dyn 'static + Fn(Bytes) -> Box<dyn Future<Output = ()>>>;
+
+/// Dispatch handler.
+#[derive(Clone)]
+enum HandlerFn {
+    /// Handler does not expect to respond.
+    NoResponse(Arc<dyn 'static + Fn(Bytes) -> Box<dyn Future<Output = ()>>>),
+    /// Handler expects responding.
+    WithResponse(Arc<dyn 'static + Fn(Bytes, WeakOutgoingSender) -> Box<dyn Future<Output = ()>>>),
+}
+
+impl Debug for HandlerFn {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        match self {
+            Self::NoResponse(_) => f.debug_tuple("NoResponse").finish_non_exhaustive(),
+            Self::WithResponse(_) => f.debug_tuple("WithResponse").finish_non_exhaustive(),
+        }
+    }
+}
 
 /// Error returned when a message cannot be dispatched.
 #[derive(::thiserror::Error)]
@@ -44,6 +64,9 @@ pub struct Dispatcher {
 impl Dispatcher {
     /// Register a handler.
     ///
+    /// If a response is expected see [register_responding][Self::register_responding]
+    /// or [register_advanced][Self::register_advanced]
+    ///
     /// If a handler with the given key exists
     /// it will be replaced.
     pub async fn register(&self, key: Bytes, handler: impl 'static + AsyncFn(Bytes)) {
@@ -51,10 +74,58 @@ impl Dispatcher {
         let handler = Arc::new(handler);
         handlers.insert(
             key,
-            Arc::new(move |message| {
+            HandlerFn::NoResponse(Arc::new(move |message| {
                 let handler = Arc::clone(&handler);
                 Box::new(async move { handler(message).await })
-            }),
+            })),
+        );
+    }
+
+    /// Register a handler which should return a response.
+    ///
+    /// The handler will run even if no method of response is available
+    /// at dispatch. For more advanced usage see [register_advanced][Self::register_advanced].
+    ///
+    /// If a handler with the given key exists
+    /// it will be replaced.
+    pub async fn register_responding(
+        &self,
+        key: Bytes,
+        handler: impl 'static + AsyncFn(Bytes) -> Bytes,
+    ) {
+        self.register_advanced(key.clone(), async move |message, sender| {
+            let response = handler(message).await;
+            if let Some(sender) = sender.upgrade() {
+                if sender.send(response).await.is_err() {
+                    ::log::error!("failed to send response for {key:?}")
+                }
+            } else {
+                ::log::warn!("failed to upgrade sender for response to {key:?}");
+            }
+        })
+        .await
+    }
+
+    /// Register a handler which should return a response.
+    ///
+    /// The async closure is given a [WeakOutgoingSender] to upgrade and
+    /// send the response to.
+    ///
+    /// If a handler with the given key exists
+    /// it will be replaced.
+    pub async fn register_advanced(
+        &self,
+        key: Bytes,
+        handler: impl 'static + AsyncFn(Bytes, WeakOutgoingSender),
+    ) {
+        let mut handlers = self.handlers.write_arc().await;
+        let handler = Arc::new(handler);
+        handlers.insert(
+            key,
+            HandlerFn::WithResponse(Arc::new(move |message, sender| {
+                let handler = Arc::clone(&handler);
+                Box::new(async move { handler(message, sender).await })
+            })),
         );
     }
 
@@ -86,16 +157,22 @@ impl Dispatcher {
         &self,
         key: Bytes,
         message: Bytes,
+        sender: WeakOutgoingSender,
     ) -> Result<impl Future<Output = ()>, MissingDispatcherError> {
         let handler = {
             let handlers = self.handlers.read_arc().await;
             let Some(handler) = handlers.get(&key) else {
                 return Err(MissingDispatcherError { key, message });
             };
-            Arc::clone(handler)
+            handler.clone()
         };
 
-        Ok(async move { Box::into_pin(handler(message)).await })
+        Ok(async move {
+            match handler {
+                HandlerFn::NoResponse(handler) => Box::into_pin(handler(message)).await,
+                HandlerFn::WithResponse(handler) => Box::into_pin(handler(message, sender)).await,
+            }
+        })
     }
 }
 

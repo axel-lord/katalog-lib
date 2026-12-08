@@ -431,6 +431,23 @@ impl OutgoingSender {
     }
 }
 
+/// Weak outgoing sender which does not contribute
+/// to reference count but has to be upgraded to use.
+#[derive(Debug, Clone)]
+pub struct WeakOutgoingSender {
+    /// Wrapped weak sender.
+    weak: ::flume::WeakSender<Outgoing>,
+}
+
+impl WeakOutgoingSender {
+    /// Attempt to upgrade into an [OutgoingSender].
+    ///
+    /// If the reference count has reached zero this will fail and return [None].
+    pub fn upgrade(self) -> Option<OutgoingSender> {
+        self.weak.upgrade().map(|tx| OutgoingSender { tx })
+    }
+}
+
 /// Receiver used to receive incoming messages.
 #[derive(Debug, Clone)]
 pub struct IncomingReceiver {
