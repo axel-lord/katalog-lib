@@ -7,18 +7,69 @@ use ::bytes::Bytes;
 use ::rustc_hash::FxHashMap;
 use ::smol::lock::RwLock;
 
-use crate::channel::WeakOutgoingSender;
+use crate::channel::{OutgoingSender, WeakOutgoingSender};
 
-// Alias for type of handler function.
-// type HandlerFn = Arc<dyn 'static + Fn(Bytes) -> Box<dyn Future<Output = ()>>>;
+/// Handler function not expecting to respond.
+type NoResponseHandlerFn = Arc<dyn 'static + Fn(Bytes) -> Box<dyn Future<Output = ()>>>;
+
+/// Handler function expecting to respond in some way.
+type WithResponseHandlerFn =
+    Arc<dyn 'static + Fn(Bytes, OutgoingSender) -> Box<dyn Future<Output = ()>>>;
 
 /// Dispatch handler.
 #[derive(Clone)]
 enum HandlerFn {
     /// Handler does not expect to respond.
-    NoResponse(Arc<dyn 'static + Fn(Bytes) -> Box<dyn Future<Output = ()>>>),
+    NoResponse(NoResponseHandlerFn),
     /// Handler expects responding.
-    WithResponse(Arc<dyn 'static + Fn(Bytes, WeakOutgoingSender) -> Box<dyn Future<Output = ()>>>),
+    WithResponse(WithResponseHandlerFn),
+}
+
+impl HandlerFn {
+    /// Bind handler function to arguments.
+    fn bind(self, message: Bytes, sender: &OutgoingSender) -> BoundHandlerFn {
+        match self {
+            HandlerFn::NoResponse(handler) => BoundHandlerFn::NoResponse { handler, message },
+            HandlerFn::WithResponse(handler) => {
+                let sender = sender.clone();
+                BoundHandlerFn::WithResponse {
+                    handler,
+                    message,
+                    sender,
+                }
+            }
+        }
+    }
+
+    /// Bind handler function to arguments, upgrading the [WeakOutgoingSender] if needed.
+    /// If it cannot be upgraded [None] is returned.
+    fn bind_weak_sender(
+        self,
+        message: Bytes,
+        sender: &WeakOutgoingSender,
+    ) -> Option<BoundHandlerFn> {
+        Some(match self {
+            HandlerFn::NoResponse(handler) => BoundHandlerFn::NoResponse { handler, message },
+            HandlerFn::WithResponse(handler) => {
+                let sender = sender.clone();
+                let sender = WeakOutgoingSender::upgrade(sender)?;
+                BoundHandlerFn::WithResponse {
+                    handler,
+                    message,
+                    sender,
+                }
+            }
+        })
+    }
+
+    /// Bind handler function to arguments, returning [None] if an [OutgoingSender] is
+    /// required.
+    fn bind_no_sender(self, message: Bytes) -> Option<BoundHandlerFn> {
+        match self {
+            HandlerFn::NoResponse(handler) => Some(BoundHandlerFn::NoResponse { handler, message }),
+            HandlerFn::WithResponse(_handler) => None,
+        }
+    }
 }
 
 impl Debug for HandlerFn {
@@ -26,6 +77,53 @@ impl Debug for HandlerFn {
         match self {
             Self::NoResponse(_) => f.debug_tuple("NoResponse").finish_non_exhaustive(),
             Self::WithResponse(_) => f.debug_tuple("WithResponse").finish_non_exhaustive(),
+        }
+    }
+}
+
+/// Handler function with bound arguments.
+enum BoundHandlerFn {
+    /// Handler does not expect to respond.
+    NoResponse {
+        /// Handler function.
+        handler: NoResponseHandlerFn,
+        /// Message to handle.
+        message: Bytes,
+    },
+    /// Handler expects responding.
+    WithResponse {
+        /// Handler function.
+        handler: WithResponseHandlerFn,
+        /// Message to handle.
+        message: Bytes,
+        /// Sender to use for response.
+        sender: OutgoingSender,
+    },
+}
+
+impl BoundHandlerFn {
+
+}
+
+impl Debug for BoundHandlerFn {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        match self {
+            Self::NoResponse {
+                handler: _,
+                message,
+            } => f
+                .debug_struct("NoResponse")
+                .field("message", message)
+                .finish_non_exhaustive(),
+            Self::WithResponse {
+                handler: _,
+                message,
+                sender,
+            } => f
+                .debug_struct("WithResponse")
+                .field("message", message)
+                .field("sender", sender)
+                .finish_non_exhaustive(),
         }
     }
 }
@@ -95,12 +193,8 @@ impl Dispatcher {
     ) {
         self.register_advanced(key.clone(), async move |message, sender| {
             let response = handler(message).await;
-            if let Some(sender) = sender.upgrade() {
-                if sender.send(response).await.is_err() {
-                    ::log::error!("failed to send response for {key:?}")
-                }
-            } else {
-                ::log::warn!("failed to upgrade sender for response to {key:?}");
+            if sender.send(response).await.is_err() {
+                ::log::error!("failed to send response for {key:?}")
             }
         })
         .await
@@ -116,7 +210,7 @@ impl Dispatcher {
     pub async fn register_advanced(
         &self,
         key: Bytes,
-        handler: impl 'static + AsyncFn(Bytes, WeakOutgoingSender),
+        handler: impl 'static + AsyncFn(Bytes, OutgoingSender),
     ) {
         let mut handlers = self.handlers.write_arc().await;
         let handler = Arc::new(handler);
@@ -157,7 +251,7 @@ impl Dispatcher {
         &self,
         key: Bytes,
         message: Bytes,
-        sender: WeakOutgoingSender,
+        sender: OutgoingSender,
     ) -> Result<impl Future<Output = ()>, MissingDispatcherError> {
         let handler = {
             let handlers = self.handlers.read_arc().await;

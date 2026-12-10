@@ -3,6 +3,7 @@
 pub mod channel;
 pub mod dispatcher;
 pub mod util;
+pub mod listener;
 
 #[doc(inline)]
 pub use util::{KeySize, MessageSize};

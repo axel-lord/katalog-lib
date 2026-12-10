@@ -1,4 +1,4 @@
-//! Sync impl.
+//! Message channel.
 
 use ::core::{
     ops::ControlFlow::{self, Break, Continue},
