@@ -6,8 +6,8 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
-async-io = "2.6.0"
-futures-util = { version = "0.3.34", default-features = false, features = ["async-await", "std", "async-await-macro"] }
+async-io = { workspace = true }
+futures-util = { workspace = true, features = ["async-await", "std", "async-await-macro"] }
 
 [lints]
 workspace = true

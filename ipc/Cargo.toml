@@ -6,18 +6,22 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
-bytes = "1.12.2"
-flume = "0.12.0"
-futures-util = { version = "0.3.34", default-features = false, features = ["async-await", "std", "async-await-macro"] }
-katalog-lib-timeout = { version = "0.2.0", path = "../timeout" }
-log = "0.4.35"
-rustc-hash = "2.1.4"
-smol = "2.0.2"
-thiserror = "2.0.21"
+bytes = { workspace = true }
+flume = { workspace = true }
+futures-util = { workspace = true, features = ["async-await", "std", "async-await-macro"] }
+katalog-lib-timeout = { workspace = true }
+log = { workspace = true }
+rustc-hash = { workspace = true }
+smol = { workspace = true }
+thiserror = { workspace = true }
+katalog-lib-label = { workspace = true }
+serde = { workspace = true }
+rmp-serde = { workspace = true }
+rmpv = { workspace = true, features = ["with-serde"] }
 
 [lints]
 workspace = true
 
 [dev-dependencies]
-env_logger = "0.11.12"
-pretty_assertions = "1.4.1"
+env_logger = { workspace = true }
+pretty_assertions = { workspace = true }
