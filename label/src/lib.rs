@@ -41,4 +41,3 @@ macro_rules! label {
 
     };
 }
-
