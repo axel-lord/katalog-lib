@@ -9,33 +9,43 @@ use ::smol::lock::RwLock;
 
 use crate::{
     channel::OutgoingSender,
-    dispatcher::{
-        handler_fn::HandlerFn,
-        register::{Finished, NoKey, NoResponse},
-    },
+    dispatcher::{handler_fn::HandlerFn, register::InitialRegister},
+    util::{KeyExtractionError, extract_key_message},
 };
 
 mod handler_fn;
-mod register;
+pub mod register;
 
-pub use register::Register;
+pub use handler_fn::{BoundHandlerFn, HandleMessageFuture};
 
-/// Error returned when a message cannot be dispatched.
+/// Error returned when a message cannot be dispatched due to a handler for it's key not being
+/// registered.
 #[derive(::thiserror::Error)]
 #[error("could not find dipatcher with key {key:?}")]
-pub struct MissingDispatcherError {
-    /// Key of the missing dispatcher.
+pub struct MissingHandlerError {
+    /// Key of the missing handler.
     pub key: Bytes,
     /// Message which could not be sent.
     pub message: Bytes,
 }
 
-impl Debug for MissingDispatcherError {
+impl Debug for MissingHandlerError {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("MissingDispatcherError")
+        f.debug_struct("MissingHandlerError")
             .field("key", &self.key)
             .finish_non_exhaustive()
     }
+}
+
+/// Error returned when dispatch fails.
+#[derive(Debug, ::thiserror::Error)]
+pub enum DispatchError {
+    /// No handler could be found for the given key.
+    #[error(transparent)]
+    MissingDisopatcher(#[from] MissingHandlerError),
+    /// The key could not be extracted.
+    #[error(transparent)]
+    KeyExtraction(#[from] KeyExtractionError),
 }
 
 /// Dispatcher for incoming messages.
@@ -44,21 +54,20 @@ impl Debug for MissingDispatcherError {
 /// is as such cheap to clone, however this also means any
 /// updates to the available handlers will be reflected in
 /// all clones.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Dispatcher {
     /// Registered handlers for dispatcher.
     handlers: Arc<RwLock<FxHashMap<Bytes, HandlerFn>>>,
 }
 
-#[expect(clippy::future_not_send, reason = "futures hold locks")]
 impl Dispatcher {
     /// Register a handler.
     pub async fn register<F>(&self, f: F)
     where
-        F: for<'a> FnOnce(Register<'a, NoKey, Bytes, NoResponse>) -> Finished,
+        F: for<'a> FnOnce(InitialRegister<'a>) -> register::Finished,
     {
         let mut handlers = self.handlers.write_arc().await;
-        f(Register::new(&mut handlers));
+        f(InitialRegister::new(&mut handlers));
     }
 
     /// Remove a handler from the dispatcher.
@@ -77,6 +86,30 @@ impl Dispatcher {
         handlers.contains_key(key)
     }
 
+    /// Get handler with the given key.
+    async fn get_handler(
+        &self,
+        key: Bytes,
+        message: Bytes,
+    ) -> Result<(HandlerFn, Bytes), MissingHandlerError> {
+        let handlers = self.handlers.read_arc().await;
+        let Some(handler) = handlers.get(&key) else {
+            return Err(MissingHandlerError { key, message });
+        };
+        Ok((handler.clone(), message))
+    }
+
+    /// Dispatch a [BoundHandlerFn] by reading the key and content from `message`.
+    ///
+    /// # Errors
+    /// If the key of the message can't be extracted.
+    /// Or if no dispatcher exists for the key of the message.
+    pub async fn dispatch(&self, message: Bytes) -> Result<BoundHandlerFn, DispatchError> {
+        let (key, message) = extract_key_message(message)?;
+        let (handler, message) = self.get_handler(key.clone(), message).await?;
+        Ok(handler.bind(key, message))
+    }
+
     /// Dispatch a handler for a message.
     ///
     /// The resulting handler is the future in the [`Ok`] variant
@@ -85,16 +118,16 @@ impl Dispatcher {
     ///
     /// # Errors
     /// If no handler with the given key is managed by this dispatcher.
-    pub async fn dispatch(
+    pub async fn dispatch_(
         &self,
         key: Bytes,
         message: Bytes,
         sender: OutgoingSender,
-    ) -> Result<impl Future<Output = ()>, MissingDispatcherError> {
+    ) -> Result<impl Future<Output = ()>, MissingHandlerError> {
         let handler = {
             let handlers = self.handlers.read_arc().await;
             let Some(handler) = handlers.get(&key) else {
-                return Err(MissingDispatcherError { key, message });
+                return Err(MissingHandlerError { key, message });
             };
             handler.clone()
         };

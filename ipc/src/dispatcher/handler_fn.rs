@@ -1,9 +1,10 @@
 //! Handler function impls.
 
-use ::core::fmt::Debug;
+use ::core::{fmt::Debug, pin::Pin};
 use ::std::sync::Arc;
 
 use ::bytes::Bytes;
+use ::smol::future::FutureExt;
 
 use crate::channel::{OutgoingSender, WeakOutgoingSender};
 
@@ -16,56 +17,21 @@ type WithResponseHandlerFn =
 
 /// Dispatch handler.
 #[derive(Clone)]
-pub enum HandlerFn {
+pub(crate) enum HandlerFn {
     /// Handler does not expect to respond.
     NoResponse(NoResponseHandlerFn),
     /// Handler expects responding.
+    #[expect(dead_code, reason = "handlers with responses not yet constructable")]
     WithResponse(WithResponseHandlerFn),
 }
 
 impl HandlerFn {
-    /// Bind handler function to arguments.
-    pub fn bind(self, message: Bytes, sender: &OutgoingSender) -> BoundHandlerFn {
-        match self {
-            HandlerFn::NoResponse(handler) => BoundHandlerFn::NoResponse { handler, message },
-            HandlerFn::WithResponse(handler) => {
-                let sender = sender.clone();
-                BoundHandlerFn::WithResponse {
-                    handler,
-                    message,
-                    sender,
-                }
-            }
-        }
-    }
-
-    /// Bind handler function to arguments, upgrading the [WeakOutgoingSender] if needed.
-    /// If it cannot be upgraded [None] is returned.
-    pub fn bind_weak_sender(
-        self,
-        message: Bytes,
-        sender: &WeakOutgoingSender,
-    ) -> Option<BoundHandlerFn> {
-        Some(match self {
-            HandlerFn::NoResponse(handler) => BoundHandlerFn::NoResponse { handler, message },
-            HandlerFn::WithResponse(handler) => {
-                let sender = sender.clone();
-                let sender = WeakOutgoingSender::upgrade(sender)?;
-                BoundHandlerFn::WithResponse {
-                    handler,
-                    message,
-                    sender,
-                }
-            }
-        })
-    }
-
-    /// Bind handler function to arguments, returning [None] if an [OutgoingSender] is
-    /// required.
-    pub fn bind_no_sender(self, message: Bytes) -> Option<BoundHandlerFn> {
-        match self {
-            HandlerFn::NoResponse(handler) => Some(BoundHandlerFn::NoResponse { handler, message }),
-            HandlerFn::WithResponse(_handler) => None,
+    /// Bind handler function to a message.
+    pub(crate) const fn bind(self, key: Bytes, message: Bytes) -> BoundHandlerFn {
+        BoundHandlerFn {
+            handler_fn: self,
+            key,
+            message,
         }
     }
 }
@@ -79,47 +45,104 @@ impl Debug for HandlerFn {
     }
 }
 
-/// Handler function with bound arguments.
-pub enum BoundHandlerFn {
-    /// Handler does not expect to respond.
-    NoResponse {
-        /// Handler function.
-        handler: NoResponseHandlerFn,
-        /// Message to handle.
-        message: Bytes,
-    },
-    /// Handler expects responding.
-    WithResponse {
-        /// Handler function.
-        handler: WithResponseHandlerFn,
-        /// Message to handle.
-        message: Bytes,
-        /// Sender to use for response.
-        sender: OutgoingSender,
-    },
+/// A handler function bound to a message.
+#[derive(Debug, Clone)]
+pub struct BoundHandlerFn {
+    /// Key of the handler.
+    key: Bytes,
+    /// Message.
+    message: Bytes,
+    /// Bound handler function.
+    handler_fn: HandlerFn,
 }
 
-impl BoundHandlerFn {}
+impl BoundHandlerFn {
+    /// Get a future handling the bound message.
+    pub fn handle(self, sender: &OutgoingSender) -> HandleMessageFuture {
+        let Self {
+            handler_fn,
+            message,
+            key,
+        } = self;
+        HandleMessageFuture::new(
+            key,
+            match handler_fn {
+                HandlerFn::NoResponse(handler) => handler(message),
+                HandlerFn::WithResponse(handler) => {
+                    let sender = sender.clone();
+                    handler(message, sender)
+                }
+            },
+        )
+    }
 
-impl Debug for BoundHandlerFn {
-    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        match self {
-            Self::NoResponse {
-                handler: _,
-                message,
-            } => f
-                .debug_struct("NoResponse")
-                .field("message", message)
-                .finish_non_exhaustive(),
-            Self::WithResponse {
-                handler: _,
-                message,
-                sender,
-            } => f
-                .debug_struct("WithResponse")
-                .field("message", message)
-                .field("sender", sender)
-                .finish_non_exhaustive(),
+    /// Get a future handling the bound message, attempting to upgrade
+    /// the sender if needed.
+    pub fn handle_weak_sender(self, sender: &WeakOutgoingSender) -> Option<HandleMessageFuture> {
+        let Self {
+            key,
+            message,
+            handler_fn,
+        } = self;
+        Some(HandleMessageFuture::new(
+            key,
+            match handler_fn {
+                HandlerFn::NoResponse(handler) => handler(message),
+                HandlerFn::WithResponse(handler) => handler(message, sender.clone().upgrade()?),
+            },
+        ))
+    }
+
+    /// Get a future handling the bound message, returning [None] if a sender is required.
+    pub fn handle_no_sender(self) -> Option<HandleMessageFuture> {
+        let Self {
+            key,
+            message,
+            handler_fn,
+        } = self;
+        Some(HandleMessageFuture::new(
+            key,
+            match handler_fn {
+                HandlerFn::NoResponse(handler) => handler(message),
+                HandlerFn::WithResponse(_) => return None,
+            },
+        ))
+    }
+}
+
+/// Future handling a message.
+pub struct HandleMessageFuture {
+    /// Key of handler.
+    key: Bytes,
+    /// Wrapped future.
+    future: Pin<Box<dyn Future<Output = ()>>>,
+}
+
+impl HandleMessageFuture {
+    /// Construct a new instance.
+    fn new(key: Bytes, future: Box<dyn Future<Output = ()>>) -> Self {
+        Self {
+            key,
+            future: Box::into_pin(future),
         }
+    }
+}
+
+impl Future for HandleMessageFuture {
+    type Output = ();
+
+    fn poll(
+        mut self: Pin<&mut Self>,
+        cx: &mut ::core::task::Context<'_>,
+    ) -> ::core::task::Poll<Self::Output> {
+        self.future.poll(cx)
+    }
+}
+
+impl Debug for HandleMessageFuture {
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("HandleMessageFuture")
+            .field("key", &self.key)
+            .finish_non_exhaustive()
     }
 }

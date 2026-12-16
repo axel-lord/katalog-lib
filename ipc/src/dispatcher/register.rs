@@ -1,4 +1,7 @@
 //! Typestate builder for registering handlers.
+//!
+//! This module contains a mix of types used to define
+//! the typestate builder.
 
 use ::core::{fmt::Debug, marker::PhantomData};
 use ::std::sync::Arc;
@@ -9,32 +12,53 @@ use ::rustc_hash::FxHashMap;
 
 use crate::dispatcher::handler_fn::HandlerFn;
 
-/// Register has no key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NoKey;
+mod private {
+    //! Implementation detail to seal classes.
+
+    /// Private token.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    pub struct Token;
+}
+
+/// Transform a message.
+///
+/// # Sealed
+/// This trait is an implementation detail which is sealed
+/// to prevent implementation.
+pub trait Message {
+    /// Type of the transformed message.
+    type Output;
+
+    #[doc(hidden)]
+    fn transform(key: &Bytes, message: Bytes, _token: private::Token) -> Option<Self::Output>;
+}
 
 /// Register has no response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct NoResponse;
+pub struct NoResponse {
+    /// Prevent construction and size.
+    _p: !,
+}
+
+/// Register has no key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NoKey {
+    /// Prevent construction.
+    _p: (),
+}
 
 /// Registration is finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Finished;
+pub struct Finished {
+    /// Prevent construction.
+    _p: (),
+}
 
 /// Builder has a key.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WithKey {
     /// Key of builder.
     key: Bytes,
-}
-
-/// Transform a message.
-pub trait Message {
-    /// Type of the transformed message.
-    type Output;
-
-    /// Transform the message.
-    fn transform(key: &Bytes, message: Bytes) -> Option<Self::Output>;
 }
 
 /// Create the message by deserializing the bytes.
@@ -50,7 +74,7 @@ where
 {
     type Output = T;
 
-    fn transform(key: &Bytes, message: Bytes) -> Option<Self::Output> {
+    fn transform(key: &Bytes, message: Bytes, _token: private::Token) -> Option<Self::Output> {
         match ::rmp_serde::from_slice(&message) {
             Ok(message) => Some(message),
             Err(err) => {
@@ -61,10 +85,17 @@ where
     }
 }
 
-impl Message for Bytes {
+/// Forward bytes as message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ForwardBytes {
+    /// Disallow size.
+    _p: !,
+}
+
+impl Message for ForwardBytes {
     type Output = Bytes;
 
-    fn transform(_key: &Bytes, message: Bytes) -> Option<Self::Output> {
+    fn transform(_key: &Bytes, message: Bytes, _token: private::Token) -> Option<Self::Output> {
         Some(message)
     }
 }
@@ -80,6 +111,9 @@ pub struct Register<'d, K, M, R> {
     /// Message transform.
     _p: PhantomData<fn() -> (M, R)>,
 }
+
+/// Initial type-state of [Register].
+pub(crate) type InitialRegister<'d> = Register<'d, NoKey, ForwardBytes, NoResponse>;
 
 impl<'d, K, M, R> Register<'d, K, M, R> {
     /// Change the key.
@@ -112,18 +146,18 @@ impl<'d, K, M, R> Register<'d, K, M, R> {
     }
 }
 
-impl<'d> Register<'d, NoKey, Bytes, NoResponse> {
+impl<'d> InitialRegister<'d> {
     /// Construct a new register instance.
     pub(crate) const fn new(dispatcher: &'d mut FxHashMap<Bytes, HandlerFn>) -> Self {
         Self {
             dispatcher,
-            key: NoKey,
+            key: NoKey { _p: () },
             _p: PhantomData,
         }
     }
 }
 
-impl<'d, R> Register<'d, NoKey, Bytes, R> {
+impl<'d, R> Register<'d, NoKey, ForwardBytes, R> {
     /// Set key from label and message type to deserialize to label target.
     pub fn label<L>(self) -> Register<'d, WithKey, Deserialize<L::Target>, R>
     where
@@ -146,7 +180,7 @@ impl<'d, M, R> Register<'d, NoKey, M, R> {
     }
 }
 
-impl<'d, K, R> Register<'d, K, Bytes, R> {
+impl<'d, K, R> Register<'d, K, ForwardBytes, R> {
     /// Deserialize bytes to get message.
     pub fn deserialize_message<T>(self) -> Register<'d, K, Deserialize<T>, R>
     where
@@ -177,13 +211,13 @@ where
                 let handler = Arc::clone(&handler);
                 let key = key.clone();
                 Box::new(async move {
-                    if let Some(message) = M::transform(&key, message) {
+                    if let Some(message) = M::transform(&key, message, private::Token) {
                         handler(message).await;
                     }
                 })
             })),
         );
 
-        Finished
+        Finished { _p: () }
     }
 }
