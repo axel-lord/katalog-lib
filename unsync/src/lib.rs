@@ -2,7 +2,7 @@
 
 pub use crate::{
     deque::{Deque, PopFront},
-    lock::{Aquire, Lock, LockGuard},
+    lock::{Aquire, AquireRc, Lock, LockGuard, LockGuardRc},
     waker_set::{WakerId, WakerSet},
 };
 

@@ -1,20 +1,21 @@
 //! Non send/sync lock for async use.
 
 use ::core::{
-    cell::{RefCell, RefMut},
+    cell::Cell,
     fmt::Debug,
+    mem::ManuallyDrop,
     ops::{Deref, DerefMut},
     pin::Pin,
     task::{Context, Poll},
 };
+use ::std::rc::Rc;
 
-use crate::{WakerId, WakerSet};
+use crate::{WakerId, WakerSet, with_cell_value};
 
 /// A non-parallell mutex.
-#[derive(Debug)]
 pub struct Lock<T> {
     /// Locked value.
-    inner: RefCell<T>,
+    inner: Cell<Option<T>>,
     /// Wakers for waiting locks.
     wakers: WakerSet,
 }
@@ -23,7 +24,7 @@ impl<T> Lock<T> {
     /// Construct a new lock guarding `value`.
     pub const fn new(value: T) -> Self {
         Self {
-            inner: RefCell::new(value),
+            inner: Cell::new(Some(value)),
             wakers: WakerSet::new(),
         }
     }
@@ -36,29 +37,36 @@ impl<T> Lock<T> {
         }
     }
 
-    /// Get a [LockGuard] if the lock is not currently locked.
+    /// Get a [Future] waiting for the lock.
+    pub fn lock_rc(self: &Rc<Self>) -> AquireRc<T> {
+        AquireRc {
+            lock: Rc::clone(self),
+            id: WakerId::new(),
+        }
+    }
+
+    /// Get a [LockGuard] if not currently locked.
     pub fn try_lock(&self) -> Option<LockGuard<'_, T>> {
-        self.inner.try_borrow_mut().ok().map(|ref_mut| LockGuard {
-            ref_mut,
+        self.inner.take().map(|value| LockGuard {
+            value: ManuallyDrop::new(value),
             lock: self,
         })
     }
 
-    /// Get a mutable reference to the locked value.
-    pub fn get_mut(&mut self) -> &mut T {
-        self.inner.get_mut()
+    /// Get a [LockGuardRc] if not currently locked.
+    pub fn try_lock_rc(self: &Rc<Self>) -> Option<LockGuardRc<T>> {
+        self.inner.take().map(|value| LockGuardRc {
+            value: ManuallyDrop::new(value),
+            lock: Rc::clone(self),
+        })
     }
-}
 
-impl<T> Clone for Lock<T>
-where
-    T: Clone,
-{
-    fn clone(&self) -> Self {
-        Self {
-            inner: self.inner.clone(),
-            wakers: WakerSet::new(),
-        }
+    /// Get a mutable reference to the locked value.
+    pub fn try_get_mut(&mut self) -> &mut T {
+        self.inner
+            .get_mut()
+            .as_mut()
+            .unwrap_or_else(|| unreachable!())
     }
 }
 
@@ -77,7 +85,24 @@ impl<T> From<T> for Lock<T> {
     }
 }
 
-/// Future aquiring a lock.
+impl<T> Debug for Lock<T>
+where
+    T: Debug,
+{
+    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+        f.debug_struct("Lock")
+            .field(
+                "inner",
+                &::core::fmt::from_fn(|f| {
+                    with_cell_value(&self.inner, |inner| Debug::fmt(inner, f))
+                }),
+            )
+            .field("wakers", &self.wakers)
+            .finish()
+    }
+}
+
+/// Future aquiring a [LockGuard].
 #[derive(Debug)]
 pub struct Aquire<'t, T> {
     /// Lock that is to be aquired.
@@ -106,30 +131,90 @@ impl<'t, T> Drop for Aquire<'t, T> {
     }
 }
 
+/// Future aquiring a [LockGuardRc].
+#[derive(Debug)]
+pub struct AquireRc<T> {
+    /// Lock that is to be aquired.
+    lock: Rc<Lock<T>>,
+    /// Id of this aquire.
+    id: WakerId,
+}
+
+impl<T> Future for AquireRc<T> {
+    type Output = LockGuardRc<T>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.lock.try_lock_rc() {
+            Some(guard) => Poll::Ready(guard),
+            None => {
+                self.lock.wakers.update(&self.id, cx.waker());
+                Poll::Pending
+            }
+        }
+    }
+}
+
 /// Lock guard.
 #[derive(Debug)]
 pub struct LockGuard<'t, T> {
-    /// Reference to guarded value.
-    ref_mut: RefMut<'t, T>,
+    /// Value on loan from the lock.
+    value: ManuallyDrop<T>,
     /// Reference to lock.
     lock: &'t Lock<T>,
 }
 
 impl<T> DerefMut for LockGuard<'_, T> {
     fn deref_mut(&mut self) -> &mut Self::Target {
-        &mut self.ref_mut
+        &mut self.value
     }
 }
 
 impl<T> Deref for LockGuard<'_, T> {
     type Target = T;
     fn deref(&self) -> &Self::Target {
-        &self.ref_mut
+        &self.value
     }
 }
 
 impl<T> Drop for LockGuard<'_, T> {
     fn drop(&mut self) {
-        self.lock.wakers.wake_all();
+        // Safety: Only place ManuallyDrop is without value is in destructor.
+        let lock = self.lock;
+        lock.wakers.wake_all();
+        let value = unsafe { ManuallyDrop::take(&mut self.value) };
+        lock.inner.set(Some(value));
+    }
+}
+
+/// Lock guard to a [Lock] in an [Rc].
+#[derive(Debug)]
+pub struct LockGuardRc<T> {
+    /// Value on loan from the lock.
+    value: ManuallyDrop<T>,
+    /// Reference to lock.
+    lock: Rc<Lock<T>>,
+}
+
+impl<T> DerefMut for LockGuardRc<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.value
+    }
+}
+
+impl<T> Deref for LockGuardRc<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.value
+    }
+}
+
+impl<T> Drop for LockGuardRc<T> {
+    fn drop(&mut self) {
+        // Safety: Only place ManuallyDrop is without value is in destructor.
+        let lock = Rc::clone(&self.lock);
+        lock.wakers.wake_all();
+        let value = unsafe { ManuallyDrop::take(&mut self.value) };
+        lock.inner.set(Some(value));
     }
 }
