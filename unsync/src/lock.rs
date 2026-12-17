@@ -90,12 +90,9 @@ impl<'t, T> Future for Aquire<'t, T> {
     type Output = LockGuard<'t, T>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.lock.inner.try_borrow_mut() {
-            Ok(ref_mut) => Poll::Ready(LockGuard {
-                ref_mut,
-                lock: self.lock,
-            }),
-            Err(_) => {
+        match self.lock.try_lock() {
+            Some(guard) => Poll::Ready(guard),
+            None => {
                 self.lock.wakers.update(&self.id, cx.waker());
                 Poll::Pending
             }
