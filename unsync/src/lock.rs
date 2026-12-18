@@ -218,3 +218,66 @@ impl<T> Drop for LockGuardRc<T> {
         lock.inner.set(Some(value));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ::core::assert_matches;
+
+    use ::async_executor::LocalExecutor;
+    use ::futures::executor::block_on;
+    use ::pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[test]
+    fn aquire_release() {
+        block_on(async {
+            let ex = LocalExecutor::new();
+            let lock = Rc::new(Lock::new(0));
+
+            let mut guard = lock.try_lock_rc().unwrap();
+
+            ex.spawn(async move {
+                *guard += 1;
+            })
+            .detach();
+
+            assert_matches!(lock.try_lock(), None);
+
+            ex.run(async {
+                let guard = lock.lock().await;
+                assert_eq!(*guard, 1);
+            })
+            .await;
+
+            assert_matches!(lock.try_lock(), Some(..));
+        })
+    }
+
+    #[test]
+    fn concurrent_addition() {
+        const N: i32 = 10;
+        block_on(async {
+            let ex = LocalExecutor::new();
+            let lock = Rc::new(Lock::new(0));
+            let mut futures = Vec::new();
+
+            for i in 1..=N {
+                let guard = lock.lock_rc();
+                let task = ex.spawn(async move {
+                    *guard.await += i;
+                });
+                futures.push(task);
+            }
+
+            ex.run(async move {
+                for task in futures {
+                    task.await;
+                }
+            })
+            .await;
+
+            assert_eq!(*lock.try_lock().unwrap(), N * (N + 1) / 2);
+        })
+    }
+}

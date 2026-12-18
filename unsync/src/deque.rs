@@ -155,3 +155,25 @@ impl<'q, T> Drop for PopBack<'q, T> {
         self.queue.wakers.remove(&self.id);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ::futures::executor::block_on;
+    use ::pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[test]
+    fn push_pop() {
+        block_on(async {
+            const N: i32 = 17;
+            let deque = Deque::new();
+
+            for i in 1..=N {
+                deque.push_back(i);
+
+                assert_eq!(deque.pop_front().await, i)
+            }
+        })
+    }
+}
