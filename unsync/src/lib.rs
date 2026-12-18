@@ -3,11 +3,13 @@
 pub use crate::{
     deque::{Deque, PopFront},
     lock::{Aquire, AquireRc, Lock, LockGuard, LockGuardRc},
+    oneshot_channel::{LocalOneshotReceiver, LocalOneshotSender, local_oneshot_channel},
     waker_set::{WakerId, WakerSet},
 };
 
 mod deque;
 mod lock;
+mod oneshot_channel;
 mod waker_set;
 
 /// perform an action with the contents of a cell.
