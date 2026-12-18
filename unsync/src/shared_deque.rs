@@ -19,7 +19,19 @@ pub struct SharedDeque<T> {
 
 impl<T> SharedDeque<T> {
     /// Construct a shared deque from a regular deque.
-    pub fn new(deque: Deque<T>) -> Self {
+    pub fn new() -> Self {
+        Self::from_deque(Deque::new())
+    }
+
+    /// Get a pair of a [SharedDeque] and a [WeakDeque].
+    pub fn pair() -> (SharedDeque<T>, WeakDeque<T>) {
+        let deque = SharedDeque::new();
+        let weak = deque.downgrade();
+        (deque, weak)
+    }
+
+    /// Construct a shared deque from a regular deque.
+    pub fn from_deque(deque: Deque<T>) -> Self {
         Self::from_rc(Rc::new(deque))
     }
 
@@ -70,7 +82,13 @@ impl<T> From<SharedDeque<T>> for Rc<Deque<T>> {
 
 impl<T> From<Deque<T>> for SharedDeque<T> {
     fn from(value: Deque<T>) -> Self {
-        SharedDeque::new(value)
+        SharedDeque::from_deque(value)
+    }
+}
+
+impl<T> Default for SharedDeque<T> {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
