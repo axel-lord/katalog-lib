@@ -68,6 +68,12 @@ impl<T> Lock<T> {
             .as_mut()
             .unwrap_or_else(|| unreachable!())
     }
+
+    /// Waker set, wakers in set are woken when an associated [LockGuard] or [LockGuardRc] is
+    /// dropped.
+    pub const fn waker_set(&self) -> &WakerSet {
+        &self.wakers
+    }
 }
 
 impl<T> Default for Lock<T>

@@ -64,6 +64,12 @@ impl<T> Deque<T> {
     pub fn try_pop_back(&self) -> Option<T> {
         with_cell_value(&self.inner, |inner| inner.pop_back())
     }
+
+    /// Waker set, wakers in set are woken when an item is pushed to the queue
+    /// or the queue is dropped.
+    pub const fn waker_set(&self) -> &WakerSet {
+        &self.wakers
+    }
 }
 
 impl<T> Debug for Deque<T>
@@ -98,12 +104,18 @@ impl<T> Default for Deque<T> {
     }
 }
 
+impl<T> Drop for Deque<T> {
+    fn drop(&mut self) {
+        self.wakers.wake_all();
+    }
+}
+
 /// Future popping a value from the front of a [Deque].
 #[derive(Debug)]
 pub struct PopFront<'q, T> {
     /// Queue that is to be popped from.
     queue: &'q Deque<T>,
-    /// Id of the queue.
+    /// Id of the waker this future registers.
     id: WakerId,
 }
 
@@ -132,7 +144,7 @@ impl<'q, T> Drop for PopFront<'q, T> {
 pub struct PopBack<'q, T> {
     /// Queue that is to be popped from.
     queue: &'q Deque<T>,
-    /// Id of the queue.
+    /// Id of the waker this future registers.
     id: WakerId,
 }
 
