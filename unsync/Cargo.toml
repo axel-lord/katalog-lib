@@ -9,3 +9,9 @@ version.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+macro_rules_attribute = "0.2.3"
+pretty_assertions.workspace = true
+smol.workspace = true
+smol-macros = "0.1.1"

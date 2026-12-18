@@ -124,3 +124,65 @@ pub fn local_oneshot_channel<T>() -> (LocalOneshotSender<T>, LocalOneshotReceive
         LocalOneshotReceiver { channel },
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use ::macro_rules_attribute::apply;
+    use ::pretty_assertions::assert_eq;
+    use ::smol::LocalExecutor;
+    use ::smol_macros::test;
+
+    use super::*;
+
+    #[apply(test!)]
+    async fn single_message() {
+        let (tx, rx) = local_oneshot_channel();
+        assert_eq!(tx.send(u64::MAX), Ok(()));
+        assert_eq!(rx.await, Some(u64::MAX));
+    }
+
+    // A more complex situation with two channels of which
+    // one is in a task.
+    #[apply(test!)]
+    async fn return_message(ex: &LocalExecutor<'_>) {
+        let (tx1, rx1) = local_oneshot_channel();
+        let (tx2, rx2) = local_oneshot_channel();
+
+        ex.spawn(async move {
+            tx2.send(rx1.await.unwrap()).unwrap();
+        })
+        .detach();
+
+        ex.run(async move {
+            tx1.send(u32::MAX).unwrap();
+            assert_eq!(rx2.await, Some(u32::MAX));
+        })
+        .await
+    }
+
+    // Receiver detects if the sender was dropped before
+    // sending message.
+    #[apply(test!)]
+    async fn dropped_sender() {
+        let (tx, rx) = local_oneshot_channel::<i32>();
+        drop(tx);
+        assert_eq!(rx.await, None)
+    }
+
+    // Sender detects if the receiver was dropped
+    // before the message was sent.
+    #[test]
+    fn dropped_receiver() {
+        let (tx, rx) = local_oneshot_channel();
+        drop(rx);
+        assert_eq!(tx.send(i32::MIN), Err(i32::MIN));
+    }
+
+    // Sender cannot react to the receiver being dropped after
+    // message is sent.
+    #[test]
+    fn dropped_receiver_late() {
+        let (tx, _rx) = local_oneshot_channel();
+        assert_eq!(tx.send(u8::MAX), Ok(()));
+    }
+}
