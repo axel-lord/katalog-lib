@@ -77,6 +77,9 @@ impl<T> Drop for LocalOneshotSender<T> {
 }
 
 /// A future returning a message sent on a oneshot channel.
+///
+/// If the result is [None] the sender was dropped before sending
+/// a message.
 #[derive(Debug)]
 pub struct LocalOneshotReceiver<T> {
     /// State shared between sender and receiver.
@@ -84,12 +87,19 @@ pub struct LocalOneshotReceiver<T> {
 }
 
 impl<T> Future for LocalOneshotReceiver<T> {
-    type Output = T;
+    type Output = Option<T>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if let Some(message) = self.channel.message.take() {
-            Poll::Ready(message)
+            Poll::Ready(Some(message))
         } else {
+            // If there are no weak Rcs no message will ever be sent on this
+            // channel.
+            if Rc::weak_count(&self.channel) == 0 {
+                return Poll::Ready(None);
+            }
+
+            // Replace the channel waker.
             if let Some(mut waker) = self.channel.waker.take() {
                 waker.clone_from(cx.waker());
                 self.channel.waker.set(Some(waker));
