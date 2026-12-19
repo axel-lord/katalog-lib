@@ -3,9 +3,11 @@
 use ::core::{
     cell::{Cell, Ref, RefCell, RefMut},
     ops::{Deref, DerefMut},
+    pin::Pin,
+    task::{Context, Poll},
 };
 
-use crate::WakerSet;
+use crate::{WakerId, WakerSet};
 
 /// A non-parallell read-write lock.
 #[derive(Debug)]
@@ -50,6 +52,33 @@ impl<T> RwLock<T> {
             inner,
             wakers: self.waker_set(),
         })
+    }
+
+    /// Get a future waiting for a [ReadGuard] to be available.
+    pub const fn read(&self) -> AquireRead<'_, T> {
+        AquireRead {
+            lock: self,
+            id: WakerId::new(),
+        }
+    }
+
+    /// Get a future waiting for a [WriteGuard] to be available.
+    pub fn write(&self) -> AquireWrite<'_, T> {
+        self.waiting.set(self.waiting.get() + 1);
+        AquireWrite {
+            lock: self,
+            id: WakerId::new(),
+        }
+    }
+
+    /// Get a mutable reference to the locked value.
+    pub fn get_mut(&mut self) -> &mut T {
+        self.inner.get_mut()
+    }
+
+    /// Convert into the inner value.
+    pub fn into_inner(self) -> T {
+        self.inner.into_inner()
     }
 
     /// Waker set, wakers in set are woken when an associated [ReadGuard] or [WriteGuard] is
@@ -121,5 +150,63 @@ impl<T> Deref for WriteGuard<'_, T> {
 impl<T> Drop for WriteGuard<'_, T> {
     fn drop(&mut self) {
         self.wakers.wake_all();
+    }
+}
+
+/// Future waitinh to aquire a [ReadGuard].
+#[derive(Debug)]
+pub struct AquireRead<'l, T> {
+    /// Read-write lock.
+    lock: &'l RwLock<T>,
+    /// Id of waker in waker set of lock.
+    id: WakerId,
+}
+
+impl<'l, T> Future for AquireRead<'l, T> {
+    type Output = ReadGuard<'l, T>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if let Some(guard) = self.lock.try_read() {
+            Poll::Ready(guard)
+        } else {
+            self.lock.waker_set().update(&self.id, cx.waker());
+            Poll::Pending
+        }
+    }
+}
+
+impl<T> Drop for AquireRead<'_, T> {
+    fn drop(&mut self) {
+        self.lock.waker_set().remove(&self.id);
+    }
+}
+
+/// Future waiting to aquire a [WriteGuard]
+#[derive(Debug)]
+pub struct AquireWrite<'l, T> {
+    /// Read-write lock.
+    lock: &'l RwLock<T>,
+    /// Id of waker in waker set of lock.
+    id: WakerId,
+}
+
+impl<'l, T> Future for AquireWrite<'l, T> {
+    type Output = WriteGuard<'l, T>;
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        if let Some(guard) = self.lock.try_write() {
+            Poll::Ready(guard)
+        } else {
+            self.lock.waker_set().update(&self.id, cx.waker());
+            Poll::Pending
+        }
+    }
+}
+
+impl<T> Drop for AquireWrite<'_, T> {
+    fn drop(&mut self) {
+        self.lock.waker_set().remove(&self.id);
+        self.lock
+            .waiting
+            .set(self.lock.waiting.get().saturating_sub(1));
     }
 }

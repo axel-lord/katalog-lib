@@ -19,6 +19,7 @@ pub mod futures {
     pub use crate::{
         deque::{PopBack, PopFront},
         lock::{Aquire, AquireRc},
+        rw_lock::{AquireRead, AquireWrite},
         shared_deque::{WeakPopBack, WeakPopFront},
     };
 }

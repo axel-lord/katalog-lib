@@ -62,11 +62,17 @@ impl<T> Lock<T> {
     }
 
     /// Get a mutable reference to the locked value.
-    pub fn try_get_mut(&mut self) -> &mut T {
+    pub fn get_mut(&mut self) -> &mut T {
+        self.inner.get_mut().as_mut().unwrap_or_else(|| {
+            unreachable!("if self is on loan it should not be possible to get a mut reference")
+        })
+    }
+
+    /// Convert into the inner value.
+    pub fn into_inner(self) -> T {
         self.inner
-            .get_mut()
-            .as_mut()
-            .unwrap_or_else(|| unreachable!())
+            .into_inner()
+            .unwrap_or_else(|| unreachable!("self should be on loan if no inner value exists"))
     }
 
     /// Waker set, wakers in set are woken when an associated [LockGuard] or [LockGuardRc] is
