@@ -183,6 +183,14 @@ impl<T> Future for WeakPopFront<T> {
     }
 }
 
+impl<T> Drop for WeakPopFront<T> {
+    fn drop(&mut self) {
+        if let Some(deque) = self.deque.upgrade() {
+            deque.waker_set().remove(&self.id);
+        }
+    }
+}
+
 /// Future popping a value from the back of a [WeakDeque].
 ///
 /// If the [Deque] is dropped [None] is awaited.
@@ -206,5 +214,13 @@ impl<T> Future for WeakPopBack<T> {
         };
         deque.waker_set().update(&self.id, cx.waker());
         Poll::Pending
+    }
+}
+
+impl<T> Drop for WeakPopBack<T> {
+    fn drop(&mut self) {
+        if let Some(deque) = self.deque.upgrade() {
+            deque.waker_set().remove(&self.id);
+        }
     }
 }

@@ -160,6 +160,12 @@ impl<T> Future for AquireRc<T> {
     }
 }
 
+impl<T> Drop for AquireRc<T> {
+    fn drop(&mut self) {
+        self.lock.wakers.remove(&self.id);
+    }
+}
+
 /// Lock guard.
 #[derive(Debug)]
 pub struct LockGuard<'t, T> {
@@ -184,9 +190,9 @@ impl<T> Deref for LockGuard<'_, T> {
 
 impl<T> Drop for LockGuard<'_, T> {
     fn drop(&mut self) {
-        // Safety: Only place ManuallyDrop is without value is in destructor.
         let lock = self.lock;
         lock.wakers.wake_all();
+        // Safety: Only place ManuallyDrop is without value is in destructor.
         let value = unsafe { ManuallyDrop::take(&mut self.value) };
         lock.inner.set(Some(value));
     }
@@ -217,9 +223,9 @@ impl<T> Deref for LockGuardRc<T> {
 
 impl<T> Drop for LockGuardRc<T> {
     fn drop(&mut self) {
-        // Safety: Only place ManuallyDrop is without value is in destructor.
         let lock = Rc::clone(&self.lock);
         lock.wakers.wake_all();
+        // Safety: Only place ManuallyDrop is without value is in destructor.
         let value = unsafe { ManuallyDrop::take(&mut self.value) };
         lock.inner.set(Some(value));
     }

@@ -60,6 +60,10 @@ impl Default for WakerId {
 }
 
 /// A set of wakers.
+///
+/// Usefull for types which need to keep track of multiple wakers.
+///
+/// When dropped all [wake][Waker::wake] is called for every waker.
 pub struct WakerSet {
     /// Counter used to grab new ids.
     counter: Cell<u64>,
@@ -80,6 +84,23 @@ impl WakerSet {
             counter: Cell::new(0),
             wakers: Cell::new(BTreeMap::new()),
         }
+    }
+
+    /// get the current value of the counter.
+    ///
+    /// Intended for debug purposes.
+    pub const fn counter(&self) -> u64 {
+        self.counter.get()
+    }
+
+    /// Returns the amount of wakers in the set.
+    pub fn len(&self) -> usize {
+        with_cell_value(&self.wakers, |wakers| wakers.len())
+    }
+
+    /// Returns true if no wakers are currently in the set.
+    pub fn is_empty(&self) -> bool {
+        with_cell_value(&self.wakers, |wakers| wakers.is_empty())
     }
 
     /// Remove a waker from the set.
@@ -132,5 +153,11 @@ impl Debug for WakerSet {
 impl Default for WakerSet {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl Drop for WakerSet {
+    fn drop(&mut self) {
+        self.wake_all();
     }
 }

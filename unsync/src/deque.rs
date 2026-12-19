@@ -104,12 +104,6 @@ impl<T> Default for Deque<T> {
     }
 }
 
-impl<T> Drop for Deque<T> {
-    fn drop(&mut self) {
-        self.wakers.wake_all();
-    }
-}
-
 /// Future popping a value from the front of a [Deque].
 #[derive(Debug)]
 pub struct PopFront<'q, T> {
