@@ -128,7 +128,7 @@ pub fn local_oneshot_channel<T>() -> (LocalOneshotSender<T>, LocalOneshotReceive
 #[cfg(test)]
 mod tests {
     use ::async_executor::LocalExecutor;
-    use ::futures::executor::block_on;
+    use ::futures_lite::future::block_on;
     use ::pretty_assertions::assert_eq;
 
     use super::*;

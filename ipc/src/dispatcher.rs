@@ -3,9 +3,9 @@
 use ::core::fmt::Debug;
 use ::std::sync::Arc;
 
+use ::async_lock::RwLock;
 use ::bytes::Bytes;
 use ::rustc_hash::FxHashMap;
-use ::smol::lock::RwLock;
 
 use crate::{
     channel::OutgoingSender,

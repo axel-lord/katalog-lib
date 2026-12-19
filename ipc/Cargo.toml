@@ -8,16 +8,19 @@ version.workspace = true
 [dependencies]
 bytes = { workspace = true }
 flume = { workspace = true }
-futures-util = { workspace = true, features = ["async-await", "std", "async-await-macro"] }
 katalog-lib-timeout = { workspace = true }
 log = { workspace = true }
 rustc-hash = { workspace = true }
-smol = { workspace = true }
 thiserror = { workspace = true }
 katalog-lib-label = { workspace = true }
 serde = { workspace = true }
 rmp-serde = { workspace = true }
 rmpv = { workspace = true, features = ["with-serde"] }
+futures-lite = { workspace = true }
+async-net = { workspace = true }
+async-executor.workspace = true
+async-io.workspace = true
+async-lock = { workspace = true }
 
 [lints]
 workspace = true

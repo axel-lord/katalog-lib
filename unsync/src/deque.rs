@@ -164,7 +164,7 @@ impl<'q, T> Drop for PopBack<'q, T> {
 
 #[cfg(test)]
 mod tests {
-    use ::futures::executor::block_on;
+    use ::futures_lite::future::block_on;
     use ::pretty_assertions::assert_eq;
 
     use super::*;

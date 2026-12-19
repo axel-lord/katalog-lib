@@ -9,14 +9,11 @@ use ::std::{
     time::Instant,
 };
 
+use ::async_net::unix::UnixStream;
 use ::bytes::{Bytes, BytesMut};
 use ::flume::{RecvTimeoutError, SendTimeoutError};
-use ::futures_util::FutureExt as _;
+use ::futures_lite::io::{AsyncReadExt, AsyncWriteExt};
 use ::katalog_lib_timeout::Timeout;
-use ::smol::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::unix::UnixStream,
-};
 
 use crate::util::MessageSize;
 
@@ -47,7 +44,7 @@ async fn write_to_stream(
     if buf.is_empty() {
         return Continue(());
     }
-    let mut write_all = stream.write_all(buf).fuse();
+    let mut write_all = stream.write_all(buf);
     loop {
         match Timeout::with_future(write_interrupt, &mut write_all).await {
             Timeout::Timeout => {
@@ -95,7 +92,7 @@ async fn read_from_stream(
     if buf.is_empty() {
         return Continue(());
     }
-    let mut read_exact = stream.read_exact(buf).fuse();
+    let mut read_exact = stream.read_exact(buf);
     loop {
         match Timeout::with_future(read_interrupt, &mut read_exact).await {
             Timeout::Timeout => {
@@ -507,7 +504,7 @@ pub fn unbounded(
             let writer_stream = stream;
             let recv = receive_incoming(incoming_sender, receiver_stream, &config);
             let send = send_outgoing(outgoing_receiver, writer_stream, &config);
-            let (read_incoming, write_outgoing) = ::smol::future::zip(recv, send).await;
+            let (read_incoming, write_outgoing) = ::futures_lite::future::zip(recv, send).await;
             ChannelResult {
                 read_incoming,
                 write_outgoing,
@@ -542,11 +539,11 @@ mod tests {
         let (channel_a, outgoing, _) = unbounded(stream_a);
         let (channel_b, _, incoming) = unbounded(stream_b);
 
-        let executor = ::smol::LocalExecutor::new();
+        let executor = ::async_executor::LocalExecutor::new();
 
-        ::smol::block_on(executor.run(async {
-            let mut task_a = executor.spawn(channel_a).fuse();
-            let mut task_b = executor.spawn(channel_b).fuse();
+        ::async_io::block_on(executor.run(async {
+            let mut task_a = executor.spawn(channel_a);
+            let mut task_b = executor.spawn(channel_b);
 
             outgoing
                 .send("Hello there!".as_bytes().into())

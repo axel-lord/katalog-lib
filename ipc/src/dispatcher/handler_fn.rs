@@ -4,7 +4,7 @@ use ::core::{fmt::Debug, pin::Pin};
 use ::std::sync::Arc;
 
 use ::bytes::Bytes;
-use ::smol::future::FutureExt;
+use ::futures_lite::FutureExt;
 
 use crate::channel::{OutgoingSender, WeakOutgoingSender};
 

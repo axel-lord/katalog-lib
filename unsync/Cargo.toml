@@ -11,6 +11,6 @@ version.workspace = true
 workspace = true
 
 [dev-dependencies]
-futures = { workspace = true, features = ["executor"] }
+futures-lite.workspace = true
 pretty_assertions.workspace = true
 async-executor = { workspace = true }

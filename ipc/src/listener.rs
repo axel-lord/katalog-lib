@@ -1,6 +1,7 @@
 //! Listyner for ipc connections.
 
-use ::smol::{LocalExecutor, net::unix::UnixListener};
+use ::async_executor::LocalExecutor;
+use ::async_net::unix::UnixListener;
 
 use crate::{
     channel::{self, ChannelResult, IncomingReceiver, OutgoingSender},
@@ -35,7 +36,7 @@ impl IpcListener {
     ///
     /// # Errors
     /// If a connection can't be accepted.
-    pub async fn listen(self, unix_listener: UnixListener) -> Result<!, ::smol::io::Error> {
+    pub async fn listen(self, unix_listener: UnixListener) -> Result<!, ::std::io::Error> {
         let Self { dispatcher } = self;
         let ex = LocalExecutor::new();
         let dispatcher = &dispatcher;
