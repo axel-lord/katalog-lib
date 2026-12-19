@@ -4,6 +4,7 @@ pub use crate::{
     deque::Deque,
     lock::{Lock, LockGuard, LockGuardRc},
     oneshot_channel::{LocalOneshotReceiver, LocalOneshotSender, local_oneshot_channel},
+    rw_lock::{ReadGuard, RwLock, WriteGuard},
     shared_deque::{SharedDeque, WeakDeque},
     waker_set::{WakerId, WakerSet},
 };
@@ -25,6 +26,7 @@ pub mod futures {
 mod deque;
 mod lock;
 mod oneshot_channel;
+mod rw_lock;
 mod shared_deque;
 mod waker_set;
 
