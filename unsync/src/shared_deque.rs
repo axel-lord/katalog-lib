@@ -93,6 +93,9 @@ impl<T> Default for SharedDeque<T> {
 }
 
 /// A weak counterpart for [SharedDeque].
+///
+/// When an equivalent to [Deque::try_pop_back] or [Deque::try_pop_front] is required
+/// upgrade to a [SharedDeque] then use the functions.
 #[derive(Debug)]
 pub struct WeakDeque<T> {
     /// Weak deque.
@@ -134,6 +137,30 @@ impl<T> WeakDeque<T> {
             deque: WeakDeque::clone(self),
             id: WakerId::new(),
         }
+    }
+
+    /// Attempt to push a value to the front of the [Deque].
+    ///
+    /// # Errors
+    /// If the [Deque] has been dropped the value is returned in the [Err] variant.
+    pub fn push_front(&self, value: T) -> Result<(), T> {
+        let Some(deque) = self.upgrade() else {
+            return Err(value);
+        };
+        deque.push_front(value);
+        Ok(())
+    }
+
+    /// Attempt to push a value to the back of the [Deque].
+    ///
+    /// # Errors
+    /// If the [Deque] has been dropped the value is returned in the [Err] variant.
+    pub fn push_back(&self, value: T) -> Result<(), T> {
+        let Some(deque) = self.upgrade() else {
+            return Err(value);
+        };
+        deque.push_back(value);
+        Ok(())
     }
 }
 
