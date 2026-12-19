@@ -16,10 +16,11 @@ pub struct IpcListener {
 }
 
 /// Receive messages.
-async fn recv_messages(d: &Dispatcher, tx: OutgoingSender, rx: IncomingReceiver) {
+async fn recv_messages(d: &Dispatcher, tx: OutgoingSender, rx: IncomingReceiver) -> ! {
     let ex = LocalExecutor::new();
     ex.run(async {
-        while let Some(message) = rx.recv().await {
+        loop {
+            let message = rx.recv().await;
             match d.dispatch(message).await {
                 Ok(handler) => ex.spawn(handler.handle(&tx)).detach(),
                 Err(err) => {

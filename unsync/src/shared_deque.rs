@@ -24,10 +24,9 @@ impl<T> SharedDeque<T> {
     }
 
     /// Get a pair of a [SharedDeque] and a [WeakDeque].
-    pub fn pair() -> (SharedDeque<T>, WeakDeque<T>) {
+    pub fn pair() -> (Self, Self) {
         let deque = SharedDeque::new();
-        let weak = deque.downgrade();
-        (deque, weak)
+        (SharedDeque::clone(&deque), deque)
     }
 
     /// Construct a shared deque from a regular deque.
@@ -46,9 +45,20 @@ impl<T> SharedDeque<T> {
         Self { deque }
     }
 
-    /// Downgrade into a weak shared deque.
+    /// Downgrade to a [WeakDeque].
     pub fn downgrade(&self) -> WeakDeque<T> {
         WeakDeque::from_weak(Rc::downgrade(&self.deque))
+    }
+
+    /// Convert into a [WeakDeque].
+    pub fn into_weak(self) -> WeakDeque<T> {
+        self.downgrade()
+    }
+
+    /// Are there any other [SharedDeque] or [WeakDeque] instances for
+    /// this [Deque].
+    pub fn is_shared(&self) -> bool {
+        Rc::strong_count(&self.deque) + Rc::weak_count(&self.deque) > 1
     }
 }
 
@@ -103,6 +113,11 @@ pub struct WeakDeque<T> {
 }
 
 impl<T> WeakDeque<T> {
+    /// Have all the [SharedDeque] instances been dropped.
+    pub fn is_disconnected(&self) -> bool {
+        self.deque.strong_count() == 0
+    }
+
     /// Convert into the inner [Weak].
     pub fn into_weak(self) -> Weak<Deque<T>> {
         let Self { deque } = self;
@@ -114,9 +129,14 @@ impl<T> WeakDeque<T> {
         Self { deque }
     }
 
-    /// Attempt to upgrade into a [SharedDeque].
+    /// Attempt to upgrade to a [SharedDeque].
     pub fn upgrade(&self) -> Option<SharedDeque<T>> {
         Weak::upgrade(&self.deque).map(SharedDeque::from_rc)
+    }
+
+    /// Attempt to convert into a [SharedDeque].
+    pub fn try_into_shared(self) -> Option<SharedDeque<T>> {
+        self.upgrade()
     }
 
     /// Attempt to pop a value from the front of the [Deque] when available.
@@ -181,6 +201,12 @@ impl<T> From<Weak<Deque<T>>> for WeakDeque<T> {
 impl<T> From<WeakDeque<T>> for Weak<Deque<T>> {
     fn from(val: WeakDeque<T>) -> Self {
         val.into_weak()
+    }
+}
+
+impl<T> From<SharedDeque<T>> for WeakDeque<T> {
+    fn from(value: SharedDeque<T>) -> Self {
+        value.into_weak()
     }
 }
 
