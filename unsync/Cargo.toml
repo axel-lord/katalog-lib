@@ -1,0 +1,16 @@
+[package]
+name = "katalog-lib-unsync"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+futures = { workspace = true, features = ["executor"] }
+pretty_assertions.workspace = true
+async-executor = { workspace = true }
