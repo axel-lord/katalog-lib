@@ -1,5 +1,6 @@
 //! Non send/sync lock for async use.
 
+use ::alloc::rc::Rc;
 use ::core::{
     cell::Cell,
     fmt::Debug,
@@ -8,7 +9,6 @@ use ::core::{
     pin::Pin,
     task::{Context, Poll},
 };
-use ::std::rc::Rc;
 
 use crate::{WakerId, WakerSet, with_cell_value};
 
@@ -239,6 +239,7 @@ impl<T> Drop for LockGuardRc<T> {
 
 #[cfg(test)]
 mod tests {
+    use ::alloc::vec::Vec;
     use ::core::assert_matches;
 
     use ::async_executor::LocalExecutor;

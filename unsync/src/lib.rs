@@ -1,4 +1,5 @@
 //! Non sync/send version of common threading apis, for use in async code.
+#![no_std]
 
 pub use crate::{
     deque::Deque,
@@ -30,6 +31,8 @@ mod oneshot_channel;
 mod rw_lock;
 mod shared_deque;
 mod waker_set;
+
+extern crate alloc;
 
 /// perform an action with the contents of a cell.
 fn with_cell_value<F, T, V>(cell_ref: &::core::cell::Cell<V>, f: F) -> T

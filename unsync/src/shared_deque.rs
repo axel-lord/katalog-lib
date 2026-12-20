@@ -1,11 +1,11 @@
 //! Shared [Deque] with a weak counterpart able to wait for push or drop.
 
+use ::alloc::rc::{Rc, Weak};
 use ::core::{
     ops::Deref,
     pin::Pin,
     task::{Context, Poll},
 };
-use ::std::rc::{Rc, Weak};
 
 use crate::{Deque, WakerId};
 

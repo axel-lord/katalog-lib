@@ -1,12 +1,12 @@
 //! Implementation for a double ended queue where one might wait for messages.
 
+use ::alloc::collections::vec_deque::VecDeque;
 use ::core::{
     cell::Cell,
     fmt::Debug,
     pin::Pin,
     task::{Context, Poll},
 };
-use ::std::collections::vec_deque::VecDeque;
 
 use crate::{WakerId, WakerSet, with_cell_value};
 

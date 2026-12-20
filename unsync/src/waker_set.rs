@@ -1,7 +1,7 @@
 //! A set of wakers.
 
+use ::alloc::collections::btree_map::{BTreeMap, Entry};
 use ::core::{cell::Cell, fmt::Debug, task::Waker};
-use ::std::collections::btree_map::{BTreeMap, Entry};
 
 use crate::with_cell_value;
 
