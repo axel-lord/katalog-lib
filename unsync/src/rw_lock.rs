@@ -210,3 +210,52 @@ impl<T> Drop for AquireWrite<'_, T> {
             .set(self.lock.waiting.get().saturating_sub(1));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use ::core::assert_matches;
+
+    use ::async_executor::LocalExecutor;
+    use ::futures_lite::future::block_on;
+    use ::pretty_assertions::assert_eq;
+
+    use super::*;
+
+    #[test]
+    fn aquire_release() {
+        block_on(async {
+            let lock = RwLock::new(0);
+            let guard = lock.try_write().unwrap();
+            let ex = LocalExecutor::new();
+
+            ex.spawn(async move {
+                let mut guard = guard;
+                *guard += 1;
+            })
+            .detach();
+
+            ex.run(async {
+                assert_eq!(*lock.read().await, 1);
+
+                let w = lock.write();
+
+                assert_matches!(lock.try_write(), Some(..));
+                assert_matches!(lock.try_read(), None);
+                drop(w);
+                assert_matches!(lock.try_read(), Some(..));
+
+                let r1 = lock.try_read().unwrap();
+                assert_matches!(lock.try_read(), Some(..));
+
+                let w = lock.write();
+                assert_matches!(lock.try_read(), None);
+                assert_matches!(lock.try_write(), None);
+                drop(w);
+                assert_matches!(lock.try_read(), Some(..));
+
+                assert_eq!(*r1, 1);
+            })
+            .await
+        })
+    }
+}
