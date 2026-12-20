@@ -1,12 +1,12 @@
 //! Implementation for a double ended queue where one might wait for messages.
 
+use ::alloc::collections::vec_deque::VecDeque;
 use ::core::{
     cell::Cell,
     fmt::Debug,
     pin::Pin,
     task::{Context, Poll},
 };
-use ::std::collections::vec_deque::VecDeque;
 
 use crate::{WakerId, WakerSet, with_cell_value};
 
@@ -164,7 +164,7 @@ impl<'q, T> Drop for PopBack<'q, T> {
 
 #[cfg(test)]
 mod tests {
-    use ::futures::executor::block_on;
+    use ::futures_lite::future::block_on;
     use ::pretty_assertions::assert_eq;
 
     use super::*;

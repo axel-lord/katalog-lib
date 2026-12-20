@@ -9,14 +9,11 @@ use ::std::{
     time::Instant,
 };
 
+use ::async_net::unix::UnixStream;
 use ::bytes::{Bytes, BytesMut};
-use ::flume::{RecvTimeoutError, SendTimeoutError};
-use ::futures_util::FutureExt as _;
+use ::futures_lite::io::{AsyncReadExt, AsyncWriteExt};
 use ::katalog_lib_timeout::Timeout;
-use ::smol::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::unix::UnixStream,
-};
+use ::katalog_lib_unsync::{SharedDeque, WeakDeque};
 
 use crate::util::MessageSize;
 
@@ -41,13 +38,13 @@ async fn write_to_stream(
     buf: &[u8],
     write_timeout: Duration,
     write_interrupt: Duration,
-    break_condition: Option<&(dyn Sync + Fn() -> bool)>,
+    break_condition: Option<&dyn Fn() -> bool>,
 ) -> ControlFlow<Result<Stop, io::Error>> {
     let start = Instant::now();
     if buf.is_empty() {
         return Continue(());
     }
-    let mut write_all = stream.write_all(buf).fuse();
+    let mut write_all = stream.write_all(buf);
     loop {
         match Timeout::with_future(write_interrupt, &mut write_all).await {
             Timeout::Timeout => {
@@ -78,7 +75,7 @@ async fn ping(
     stream: &mut UnixStream,
     write_timeout: Duration,
     write_interrupt: Duration,
-    break_condition: Option<&(dyn Sync + Fn() -> bool)>,
+    break_condition: Option<&dyn Fn() -> bool>,
 ) -> ControlFlow<Result<Stop, io::Error>> {
     write_to_stream(stream, &[], write_timeout, write_interrupt, break_condition).await
 }
@@ -89,13 +86,13 @@ async fn read_from_stream(
     buf: &mut [u8],
     read_timeout: Duration,
     read_interrupt: Duration,
-    break_condition: Option<&(dyn Sync + Fn() -> bool)>,
+    break_condition: Option<&dyn Fn() -> bool>,
 ) -> ControlFlow<Result<Stop, io::Error>> {
     let start = Instant::now();
     if buf.is_empty() {
         return Continue(());
     }
-    let mut read_exact = stream.read_exact(buf).fuse();
+    let mut read_exact = stream.read_exact(buf);
     loop {
         match Timeout::with_future(read_interrupt, &mut read_exact).await {
             Timeout::Timeout => {
@@ -128,8 +125,6 @@ pub struct ChannelConfig {
     read_interrupt: Duration,
     /// Timeout between interrupts when writing to stream.
     write_interrupt: Duration,
-    /// Timeout between interrupts when sending incoming messages.
-    send_interrupt: Duration,
     /// Timeout between interrupts when receiving outgoing messages.
     receive_interrupt: Duration,
     /// Timeout when writing to stream after which the stream is considered abandoned.
@@ -138,8 +133,6 @@ pub struct ChannelConfig {
     /// Write end should ping the stream at a lower rate (write_interrupt) to avoid this
     /// when nothing is sent.
     read_timeout: Duration,
-    /// Timeout when forwarding incoming messages, when exceeded reading is stopped.
-    send_timeout: Duration,
     /// Max received message size.
     max_received_size: MessageSize,
     /// Max sent message size.
@@ -152,11 +145,9 @@ impl ChannelConfig {
         Self {
             read_interrupt: Duration::from_millis(200),
             write_interrupt: Duration::from_millis(200),
-            send_interrupt: Duration::from_millis(200),
             receive_interrupt: Duration::from_millis(200),
             write_timeout: Duration::from_secs(5),
             read_timeout: Duration::from_secs(5),
-            send_timeout: Duration::from_secs(5),
             max_received_size: 4_294_967_295,
             max_sent_size: 4_294_967_295,
         }
@@ -178,11 +169,11 @@ struct Incoming(Bytes);
 /// # Errors
 /// If the received message is too large, or an io error occurs on the stream.
 async fn receive_incoming(
-    sender: ::flume::Sender<Incoming>,
+    sender: WeakDeque<Incoming>,
     mut stream: UnixStream,
     config: &ChannelConfig,
 ) -> Result<Stop, io::Error> {
-    let break_condition: &(dyn Sync + Fn() -> bool) = &|| sender.receiver_count() == 0;
+    let break_condition: &dyn Fn() -> bool = &|| sender.is_disconnected();
     let break_condition = Some(break_condition);
 
     let mut buf = [0u8; size_of::<MessageSize>()];
@@ -231,26 +222,8 @@ async fn receive_incoming(
             return result;
         }
 
-        let start = Instant::now();
-        let mut send = sender.send_async(Incoming(buf.into()));
-        loop {
-            match Timeout::with_future(config.send_interrupt, &mut send).await {
-                Timeout::Timeout => {
-                    if sender.receiver_count() == 0 {
-                        return Ok(Stop::Break);
-                    }
-                    if Instant::now() - start > config.send_timeout {
-                        return Err(io::Error::other(format!(
-                            "maximum send timeout of {}ms exceeded",
-                            config.send_timeout.as_millis()
-                        )));
-                    }
-                }
-                Timeout::Value(result) => match result {
-                    Ok(_) => break,
-                    Err(_) => return Ok(Stop::Break),
-                },
-            }
+        if sender.push_back(Incoming(buf.into())).is_err() {
+            return Ok(Stop::Break);
         }
     }
 }
@@ -269,19 +242,19 @@ enum Outgoing {
 /// # Errors
 /// If the message to send is too large, or an io error occurs on the stream.
 async fn send_outgoing(
-    receiver: ::flume::Receiver<Outgoing>,
+    receiver: WeakDeque<Outgoing>,
     mut stream: UnixStream,
     config: &ChannelConfig,
 ) -> Result<Stop, io::Error> {
-    let break_condition: &(dyn Sync + Fn() -> bool) = &|| receiver.sender_count() == 0;
+    let break_condition: &dyn Fn() -> bool = &|| receiver.is_disconnected();
     let break_condition = Some(break_condition);
 
     loop {
-        let mut recv = receiver.recv_async();
+        let mut recv = receiver.pop_front();
         let message = loop {
             match Timeout::with_future(config.receive_interrupt, &mut recv).await {
                 Timeout::Timeout => {
-                    if receiver.sender_count() == 0 {
+                    if receiver.is_disconnected() {
                         return Ok(Stop::Break);
                     }
                     if let Break(result) = ping(
@@ -296,8 +269,8 @@ async fn send_outgoing(
                     }
                 }
                 Timeout::Value(result) => match result {
-                    Ok(message) => break message,
-                    Err(_) => return Ok(Stop::Break),
+                    Some(message) => break message,
+                    None => return Ok(Stop::Break),
                 },
             }
         };
@@ -366,7 +339,7 @@ async fn send_outgoing(
 #[derive(Debug, Clone)]
 pub struct OutgoingSender {
     /// Message sender.
-    tx: ::flume::Sender<Outgoing>,
+    tx: SharedDeque<Outgoing>,
 }
 
 impl OutgoingSender {
@@ -374,60 +347,13 @@ impl OutgoingSender {
     ///
     /// # Errors
     /// If there are no receivers the message is returned.
-    pub fn send_blocking(&self, message: Bytes, timeout: Duration) -> Result<(), Bytes> {
-        loop {
-            match self
-                .tx
-                .send_timeout(Outgoing::Message(message.clone()), timeout)
-            {
-                Ok(_) => return Ok(()),
-                Err(err) => match err {
-                    SendTimeoutError::Timeout(_msg) => {
-                        if self.tx.receiver_count() == 0 {
-                            return Err(message);
-                        }
-                    }
-                    SendTimeoutError::Disconnected(_msg) => {
-                        return Err(message);
-                    }
-                },
-            }
-        }
-    }
-
-    /// Send a message.
-    ///
-    /// # Errors
-    /// If there are no receivers the message is returned.
-    pub async fn send(&self, message: Bytes) -> Result<(), Bytes> {
-        self.tx
-            .send_async(Outgoing::Message(message.clone()))
-            .await
-            .map_err(|_err| message)
+    pub fn send(&self, message: Bytes) {
+        self.tx.push_back(Outgoing::Message(message));
     }
 
     /// Send a kill message to the channel.
-    /// If the message can be sent true is returned.
-    pub fn kill_channel_blocking(&self, timeout: Duration) -> bool {
-        loop {
-            match self.tx.send_timeout(Outgoing::Kill, timeout) {
-                Ok(_) => return true,
-                Err(err) => match err {
-                    SendTimeoutError::Timeout(_) => {
-                        if self.tx.receiver_count() == 0 {
-                            return false;
-                        }
-                    }
-                    SendTimeoutError::Disconnected(_) => return false,
-                },
-            }
-        }
-    }
-
-    /// Send a kill message to the channel.
-    /// If the message can be sent true is returned.
-    pub async fn kill_channel(&self) -> bool {
-        self.tx.send_async(Outgoing::Kill).await.is_ok()
+    pub fn kill_channel(&self) {
+        self.tx.push_back(Outgoing::Kill);
     }
 }
 
@@ -436,7 +362,7 @@ impl OutgoingSender {
 #[derive(Debug, Clone)]
 pub struct WeakOutgoingSender {
     /// Wrapped weak sender.
-    weak: ::flume::WeakSender<Outgoing>,
+    weak: WeakDeque<Outgoing>,
 }
 
 impl WeakOutgoingSender {
@@ -452,31 +378,14 @@ impl WeakOutgoingSender {
 #[derive(Debug, Clone)]
 pub struct IncomingReceiver {
     /// Message receiver.
-    rx: ::flume::Receiver<Incoming>,
+    rx: SharedDeque<Incoming>,
 }
 
 impl IncomingReceiver {
     /// Receive a message. None if channel is closed.
-    pub fn recv_blocking(&self, timeout: Duration) -> Option<Bytes> {
-        loop {
-            match self.rx.recv_timeout(timeout) {
-                Ok(Incoming(message)) => return Some(message),
-                Err(err) => match err {
-                    RecvTimeoutError::Timeout => {
-                        if self.rx.sender_count() == 0 {
-                            return None;
-                        }
-                    }
-                    RecvTimeoutError::Disconnected => return None,
-                },
-            }
-        }
-    }
-
-    /// Receive a message. None if channel is closed.
-    pub async fn recv(&self) -> Option<Bytes> {
-        let Incoming(message) = self.rx.recv_async().await.ok()?;
-        Some(message)
+    pub async fn recv(&self) -> Bytes {
+        let Incoming(message) = self.rx.pop_front().await;
+        message
     }
 }
 
@@ -497,17 +406,17 @@ pub fn unbounded(
     OutgoingSender,
     IncomingReceiver,
 ) {
-    let (tx, outgoing_receiver) = ::flume::unbounded();
-    let (incoming_sender, rx) = ::flume::unbounded();
+    let (tx, outgoing_receiver) = SharedDeque::pair();
+    let (incoming_sender, rx) = SharedDeque::pair();
 
     (
         async move {
             let config = ChannelConfig::new();
             let receiver_stream = stream.clone();
             let writer_stream = stream;
-            let recv = receive_incoming(incoming_sender, receiver_stream, &config);
-            let send = send_outgoing(outgoing_receiver, writer_stream, &config);
-            let (read_incoming, write_outgoing) = ::smol::future::zip(recv, send).await;
+            let recv = receive_incoming(incoming_sender.into_weak(), receiver_stream, &config);
+            let send = send_outgoing(outgoing_receiver.into_weak(), writer_stream, &config);
+            let (read_incoming, write_outgoing) = ::futures_lite::future::zip(recv, send).await;
             ChannelResult {
                 read_incoming,
                 write_outgoing,
@@ -542,28 +451,22 @@ mod tests {
         let (channel_a, outgoing, _) = unbounded(stream_a);
         let (channel_b, _, incoming) = unbounded(stream_b);
 
-        let executor = ::smol::LocalExecutor::new();
+        let executor = ::async_executor::LocalExecutor::new();
 
-        ::smol::block_on(executor.run(async {
-            let mut task_a = executor.spawn(channel_a).fuse();
-            let mut task_b = executor.spawn(channel_b).fuse();
+        ::async_io::block_on(executor.run(async {
+            let mut task_a = executor.spawn(channel_a);
+            let mut task_b = executor.spawn(channel_b);
 
-            outgoing
-                .send("Hello there!".as_bytes().into())
-                .await
-                .unwrap();
+            outgoing.send("Hello there!".as_bytes().into());
 
-            let message = incoming.recv().await.unwrap();
+            let message = incoming.recv().await;
             let message = String::from_utf8(message.into()).unwrap();
 
             assert_str_eq!(message, "Hello there!");
 
-            outgoing
-                .send("Hello there2!".as_bytes().into())
-                .await
-                .unwrap();
+            outgoing.send("Hello there2!".as_bytes().into());
 
-            let message = incoming.recv().await.unwrap();
+            let message = incoming.recv().await;
             let message = String::from_utf8(message.into()).unwrap();
 
             assert_str_eq!(message, "Hello there2!");

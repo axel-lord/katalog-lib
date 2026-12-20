@@ -1,12 +1,12 @@
 //! Implementation of a channel which sends a single message.
 
+use ::alloc::rc::{Rc, Weak};
 use ::core::{
     cell::Cell,
     fmt::Debug,
     pin::Pin,
     task::{Context, Poll, Waker},
 };
-use ::std::rc::{Rc, Weak};
 
 use crate::with_cell_value;
 
@@ -128,7 +128,7 @@ pub fn local_oneshot_channel<T>() -> (LocalOneshotSender<T>, LocalOneshotReceive
 #[cfg(test)]
 mod tests {
     use ::async_executor::LocalExecutor;
-    use ::futures::executor::block_on;
+    use ::futures_lite::future::block_on;
     use ::pretty_assertions::assert_eq;
 
     use super::*;

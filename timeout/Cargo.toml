@@ -7,7 +7,7 @@ version.workspace = true
 
 [dependencies]
 async-io = { workspace = true }
-futures-util = { workspace = true, features = ["async-await", "std", "async-await-macro"] }
+futures-lite.workspace = true
 
 [lints]
 workspace = true

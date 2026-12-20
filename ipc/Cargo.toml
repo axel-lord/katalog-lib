@@ -6,18 +6,20 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+async-executor.workspace = true
+async-io.workspace = true
+async-net = { workspace = true }
 bytes = { workspace = true }
-flume = { workspace = true }
-futures-util = { workspace = true, features = ["async-await", "std", "async-await-macro"] }
-katalog-lib-timeout = { workspace = true }
-log = { workspace = true }
-rustc-hash = { workspace = true }
-smol = { workspace = true }
-thiserror = { workspace = true }
+futures-lite = { workspace = true }
 katalog-lib-label = { workspace = true }
-serde = { workspace = true }
+katalog-lib-timeout = { workspace = true }
+katalog-lib-unsync = { workspace = true }
+log = { workspace = true }
 rmp-serde = { workspace = true }
 rmpv = { workspace = true, features = ["with-serde"] }
+rustc-hash = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
 
 [lints]
 workspace = true

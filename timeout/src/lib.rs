@@ -3,7 +3,7 @@
 use ::core::time::Duration;
 
 use ::async_io::Timer;
-use ::futures_util::{FutureExt as _, future::FusedFuture};
+use ::futures_lite::FutureExt;
 
 /// Result of a timeout ran on a future.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -16,15 +16,16 @@ pub enum Timeout<T> {
 
 impl<T> Timeout<T> {
     /// Timeout a future, returning either the result or timeout.
-    pub async fn with_future<F: FusedFuture<Output = T> + Unpin>(
+    pub async fn with_future<F: Future<Output = T> + Unpin>(
         timeout: Duration,
-        mut future: &mut F,
+        future: F,
     ) -> Timeout<T> {
-        let mut timeout = Timer::after(timeout).fuse();
-        ::futures_util::select! {
-            result = future => Timeout::Value(result),
-            _ = timeout => Timeout::Timeout,
-        }
+        async move { Timeout::Value(future.await) }
+            .or(async {
+                Timer::after(timeout).await;
+                Timeout::Timeout
+            })
+            .await
     }
 
     /// Returns the contained [`Value`][Timeout::Value] value, consuming the `self` value.
