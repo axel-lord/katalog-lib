@@ -1,10 +1,10 @@
 //! Dispatch incoming messages to handlers.
 
 use ::core::fmt::Debug;
-use ::std::sync::Arc;
+use ::std::rc::Rc;
 
-use ::async_lock::RwLock;
 use ::bytes::Bytes;
+use ::katalog_lib_unsync::RwLock;
 use ::rustc_hash::FxHashMap;
 
 use crate::{
@@ -57,7 +57,7 @@ pub enum DispatchError {
 #[derive(Clone, Default)]
 pub struct Dispatcher {
     /// Registered handlers for dispatcher.
-    handlers: Arc<RwLock<FxHashMap<Bytes, HandlerFn>>>,
+    handlers: Rc<RwLock<FxHashMap<Bytes, HandlerFn>>>,
 }
 
 impl Dispatcher {
@@ -66,7 +66,7 @@ impl Dispatcher {
     where
         F: for<'a> FnOnce(InitialRegister<'a>) -> register::Finished,
     {
-        let mut handlers = self.handlers.write_arc().await;
+        let mut handlers = self.handlers.write().await;
         f(InitialRegister::new(&mut handlers));
     }
 
@@ -75,14 +75,14 @@ impl Dispatcher {
     /// If the handler was registered `true` is returned,
     /// otherwise `false` is returned.
     pub async fn remove(&self, key: &[u8]) -> bool {
-        let mut handlers = self.handlers.write_arc().await;
+        let mut handlers = self.handlers.write().await;
         handlers.remove(key).is_some()
     }
 
     /// Returns `true` if a handler for the given key is registered,
     /// otherwise `false`.
     pub async fn has_handler(&self, key: &[u8]) -> bool {
-        let handlers = self.handlers.read_arc().await;
+        let handlers = self.handlers.read().await;
         handlers.contains_key(key)
     }
 
@@ -92,7 +92,7 @@ impl Dispatcher {
         key: Bytes,
         message: Bytes,
     ) -> Result<(HandlerFn, Bytes), MissingHandlerError> {
-        let handlers = self.handlers.read_arc().await;
+        let handlers = self.handlers.read().await;
         let Some(handler) = handlers.get(&key) else {
             return Err(MissingHandlerError { key, message });
         };
@@ -125,7 +125,7 @@ impl Dispatcher {
         sender: OutgoingSender,
     ) -> Result<impl Future<Output = ()>, MissingHandlerError> {
         let handler = {
-            let handlers = self.handlers.read_arc().await;
+            let handlers = self.handlers.read().await;
             let Some(handler) = handlers.get(&key) else {
                 return Err(MissingHandlerError { key, message });
             };

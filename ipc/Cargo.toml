@@ -8,7 +8,6 @@ version.workspace = true
 [dependencies]
 async-executor.workspace = true
 async-io.workspace = true
-async-lock.workspace = true
 async-net = { workspace = true }
 bytes = { workspace = true }
 futures-lite = { workspace = true }

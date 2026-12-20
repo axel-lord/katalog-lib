@@ -45,7 +45,6 @@ rustc-hash = "2.1.4"
 serde = "1.0.230"
 thiserror = "2.0.21"
 async-executor = "1.14.1"
-async-lock = "3.5.0"
 async-net = "2.0.0"
 futures-lite = "2.7.0"
 katalog-lib-unsync = { path = "unsync" }
