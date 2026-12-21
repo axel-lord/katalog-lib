@@ -48,3 +48,4 @@ async-executor = "1.14.1"
 async-net = "2.0.0"
 futures-lite = "2.7.0"
 katalog-lib-unsync = { path = "unsync" }
+pin-project-lite = "0.2.19"

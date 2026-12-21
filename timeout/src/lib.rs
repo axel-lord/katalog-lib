@@ -1,9 +1,13 @@
 //! Utility to timeot futures.
 
-use ::core::time::Duration;
+use ::core::{
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
 
 use ::async_io::Timer;
-use ::futures_lite::FutureExt;
+use ::pin_project_lite::pin_project;
 
 /// Result of a timeout ran on a future.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -15,19 +19,6 @@ pub enum Timeout<T> {
 }
 
 impl<T> Timeout<T> {
-    /// Timeout a future, returning either the result or timeout.
-    pub async fn with_future<F: Future<Output = T> + Unpin>(
-        timeout: Duration,
-        future: F,
-    ) -> Timeout<T> {
-        async move { Timeout::Value(future.await) }
-            .or(async {
-                Timer::after(timeout).await;
-                Timeout::Timeout
-            })
-            .await
-    }
-
     /// Returns the contained [`Value`][Timeout::Value] value, consuming the `self` value.
     ///
     /// # Panics
@@ -76,3 +67,72 @@ impl<T> From<Option<T>> for Timeout<T> {
         }
     }
 }
+
+pin_project! {
+    /// A timeout applied to a future.
+    ///
+    /// If the timer runs out [Timeout::Timeout] is returned.
+    /// Otherwise [Timeout::Value] is returned with the output of
+    /// the future.
+    #[derive(Debug)]
+    pub struct TimeoutFuture<F> {
+        #[pin]
+        future: F,
+        timeout: Timer,
+    }
+}
+
+impl<F> TimeoutFuture<F>
+where
+    F: Future,
+{
+    /// Create a new timeout for the given future with the given timeout.
+    pub fn new(future: F, duration: Duration) -> Self {
+        Self {
+            future,
+            timeout: Timer::after(duration),
+        }
+    }
+}
+
+impl<F> Future for TimeoutFuture<F>
+where
+    F: Future,
+{
+    type Output = Timeout<F::Output>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut this = self.project();
+
+        if let Poll::Ready(value) = this.future.poll(cx) {
+            return Poll::Ready(Timeout::Value(value));
+        }
+
+        if Pin::new(&mut this.timeout).poll(cx).is_ready() {
+            return Poll::Ready(Timeout::Timeout);
+        }
+
+        Poll::Pending
+    }
+}
+
+/// Extension trait for [Future]. Adding a timeout function.
+pub trait TimeoutExt: Future {
+    /// Apply a timeout of `duration` to this future.
+    fn timeout(self, duration: Duration) -> TimeoutFuture<Self>
+    where
+        Self: Sized,
+    {
+        TimeoutFuture::new(self, duration)
+    }
+
+    /// Timeout a mutable reference of this future.
+    fn timeout_mut(&mut self, duration: Duration) -> TimeoutFuture<&mut Self>
+    where
+        Self: Unpin,
+    {
+        TimeoutFuture::new(self, duration)
+    }
+}
+
+impl<F> TimeoutExt for F where F: Future {}

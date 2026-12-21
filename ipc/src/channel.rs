@@ -12,7 +12,7 @@ use ::std::{
 use ::async_net::unix::UnixStream;
 use ::bytes::{Bytes, BytesMut};
 use ::futures_lite::io::{AsyncReadExt, AsyncWriteExt};
-use ::katalog_lib_timeout::Timeout;
+use ::katalog_lib_timeout::{Timeout, TimeoutExt};
 use ::katalog_lib_unsync::{SharedDeque, WeakDeque};
 
 use crate::util::MessageSize;
@@ -46,7 +46,7 @@ async fn write_to_stream(
     }
     let mut write_all = stream.write_all(buf);
     loop {
-        match Timeout::with_future(write_interrupt, &mut write_all).await {
+        match write_all.timeout_mut(write_interrupt).await {
             Timeout::Timeout => {
                 if let Some(break_condition) = break_condition
                     && break_condition()
@@ -94,7 +94,7 @@ async fn read_from_stream(
     }
     let mut read_exact = stream.read_exact(buf);
     loop {
-        match Timeout::with_future(read_interrupt, &mut read_exact).await {
+        match read_exact.timeout_mut(read_interrupt).await {
             Timeout::Timeout => {
                 if let Some(break_condition) = break_condition
                     && break_condition()
@@ -252,7 +252,7 @@ async fn send_outgoing(
     loop {
         let mut recv = receiver.pop_front();
         let message = loop {
-            match Timeout::with_future(config.receive_interrupt, &mut recv).await {
+            match recv.timeout_mut(config.receive_interrupt).await {
                 Timeout::Timeout => {
                     if receiver.is_disconnected() {
                         return Ok(Stop::Break);
@@ -473,12 +473,8 @@ mod tests {
             drop((incoming, outgoing));
             ::log::info!("waiting for stop");
 
-            Timeout::with_future(Duration::from_secs(5), &mut task_a)
-                .await
-                .unwrap();
-            Timeout::with_future(Duration::from_secs(5), &mut task_b)
-                .await
-                .unwrap();
+            task_a.timeout_mut(Duration::from_secs(5)).await.unwrap();
+            task_b.timeout_mut(Duration::from_secs(5)).await.unwrap();
         }));
     }
 }
