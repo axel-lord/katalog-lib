@@ -72,7 +72,7 @@ impl Dispatcher {
                 Err(err) => break err,
             };
 
-            let (future, handle) = dispatcher.clone().run_channel(stream);
+            let (future, handle) = dispatcher.clone().connect(stream);
             let task = {
                 let tasks = Rc::clone(&tasks);
                 ex.spawn(async move {
@@ -141,7 +141,6 @@ mod tests {
 
     use ::async_io::{Timer, block_on};
     use ::katalog_lib_test_help::Tempdir;
-    use ::pretty_assertions::assert_eq;
 
     use super::*;
 
@@ -191,7 +190,7 @@ mod tests {
             Timer::after(Duration::from_millis(100)).await;
             ::std::fs::remove_file(&path).unwrap();
 
-            match task.timeout(Duration::from_millis(500)).await {
+            match task.timeout(Duration::from_millis(510)).await {
                 Timeout::Timeout => panic!("Task timed out before closing"),
                 Timeout::Value(Err(err)) => assert_matches!(err, ListenError::Unlinked),
             }

@@ -3,14 +3,11 @@
 use ::core::fmt::Debug;
 use ::std::rc::Rc;
 
-use ::async_executor::LocalExecutor;
-use ::async_net::unix::UnixStream;
 use ::bytes::Bytes;
 use ::katalog_lib_unsync::RwLock;
 use ::rustc_hash::FxHashMap;
 
 use crate::{
-    channel::{self, ChannelResult},
     dispatcher::{handler_fn::HandlerFn, register::InitialRegister},
     util::{KeyExtractionError, extract_key_message},
 };
@@ -18,8 +15,11 @@ use crate::{
 mod handler_fn;
 pub mod register;
 
-pub use crate::listener::ListenError;
-pub use handler_fn::{BoundHandlerFn, HandleMessageFuture};
+pub use crate::{
+    connection::ConnectError,
+    dispatcher::handler_fn::{BoundHandlerFn, HandleMessageFuture},
+    listener::ListenError,
+};
 
 /// Error returned when a message cannot be dispatched due to a handler for it's key not being
 /// registered.
@@ -111,56 +111,6 @@ impl Dispatcher {
         let (key, message) = extract_key_message(message)?;
         let (handler, message) = self.get_handler(key.clone(), message).await?;
         Ok(handler.bind(key, message))
-    }
-
-    /// Run a channel for the given stream.
-    ///
-    /// Returns a pair of a future driving the channel and a handle to
-    /// the message queues in use by the channel, when the handle is dropped
-    /// the channel start exiting.
-    pub fn run_channel(
-        self,
-        stream: UnixStream,
-    ) -> (impl Future<Output = ()>, crate::channel::Handle) {
-        let (channel, handle, tx, rx) = channel::unbounded(stream);
-        let dispatcher = self;
-
-        (
-            async move {
-                let ex = LocalExecutor::new();
-                let task = ex.spawn(async move {
-                    let ChannelResult {
-                        read_incoming,
-                        write_outgoing,
-                    } = channel.await;
-                    if let Err(err) = read_incoming {
-                        ::log::error!("channel reader closed with error\n{err}");
-                    }
-                    if let Err(err) = write_outgoing {
-                        ::log::error!("channel writer closed with error\n{err}");
-                    }
-                });
-
-                ex.run(async {
-                    loop {
-                        let Some(message) = rx.recv().await else {
-                            tx.kill_channel();
-                            break;
-                        };
-
-                        match dispatcher.dispatch(message).await {
-                            Ok(handler) => ex.spawn(handler.handle(tx.clone())).detach(),
-                            Err(err) => {
-                                ::log::error!("failed to dispatch handler for message\n{err}")
-                            }
-                        }
-                    }
-                })
-                .await;
-                task.await;
-            },
-            handle,
-        )
     }
 }
 
