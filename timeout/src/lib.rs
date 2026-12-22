@@ -11,6 +11,7 @@ use ::pin_project_lite::pin_project;
 
 /// Result of a timeout ran on a future.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[must_use]
 pub enum Timeout<T> {
     /// Timeout was reached.
     Timeout,
@@ -50,6 +51,18 @@ impl<T> Timeout<T> {
             Timeout::Timeout => None,
             Timeout::Value(value) => Some(value),
         }
+    }
+
+    /// Returns `true` if the timeout is [`Timeout`][Timeout::Timeout].
+    #[must_use]
+    pub const fn is_timeout(&self) -> bool {
+        matches!(self, Self::Timeout)
+    }
+
+    /// Returns `true` if the timeout is [`Value`][Timeout::Value].
+    #[must_use]
+    pub const fn is_value(&self) -> bool {
+        matches!(self, Self::Value(..))
     }
 }
 

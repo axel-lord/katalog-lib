@@ -337,9 +337,28 @@ async fn send_outgoing(
 
 /// Sender used to send outgoing messages.
 #[derive(Debug, Clone)]
-pub struct OutgoingSender {
+pub struct Handle {
     /// Message sender.
     tx: SharedDeque<Outgoing>,
+    /// Message receiver.
+    rx: SharedDeque<Incoming>,
+}
+
+impl Handle {
+    /// Send a kill message to the outgoing channel and drop all handles.
+    pub fn kill(self) {
+        let Self { tx, rx } = self;
+        drop(rx);
+        tx.push_back(Outgoing::Kill);
+    }
+}
+
+/// Weak outgoing sender which does not contribute
+/// to reference count but has to be upgraded to use.
+#[derive(Debug, Clone)]
+pub struct OutgoingSender {
+    /// Wrapped weak sender.
+    weak: WeakDeque<Outgoing>,
 }
 
 impl OutgoingSender {
@@ -347,45 +366,37 @@ impl OutgoingSender {
     ///
     /// # Errors
     /// If there are no receivers the message is returned.
-    pub fn send(&self, message: Bytes) {
-        self.tx.push_back(Outgoing::Message(message));
+    pub fn send(&self, message: Bytes) -> Result<(), Bytes> {
+        if let Err(message) = self.weak.push_back(Outgoing::Message(message)) {
+            let Outgoing::Message(message) = message else {
+                unreachable!()
+            };
+            return Err(message);
+        }
+        Ok(())
     }
 
     /// Send a kill message to the channel.
-    pub fn kill_channel(&self) {
-        self.tx.push_back(Outgoing::Kill);
-    }
-}
-
-/// Weak outgoing sender which does not contribute
-/// to reference count but has to be upgraded to use.
-#[derive(Debug, Clone)]
-pub struct WeakOutgoingSender {
-    /// Wrapped weak sender.
-    weak: WeakDeque<Outgoing>,
-}
-
-impl WeakOutgoingSender {
-    /// Attempt to upgrade into an [OutgoingSender].
     ///
-    /// If the reference count has reached zero this will fail and return [None].
-    pub fn upgrade(self) -> Option<OutgoingSender> {
-        self.weak.upgrade().map(|tx| OutgoingSender { tx })
+    /// If the channel is already closed `false` is returned.
+    pub fn kill_channel(&self) -> bool {
+        self.weak.push_back(Outgoing::Kill).is_ok()
     }
 }
 
-/// Receiver used to receive incoming messages.
+/// Weak incoming receiver which does not contribute to reference count
+/// but has to be upgraded to use.
 #[derive(Debug, Clone)]
-pub struct IncomingReceiver {
-    /// Message receiver.
-    rx: SharedDeque<Incoming>,
+pub(crate) struct IncomingReceiver {
+    /// Wrapped weak receiver.
+    weak: WeakDeque<Incoming>,
 }
 
 impl IncomingReceiver {
     /// Receive a message. None if channel is closed.
-    pub async fn recv(&self) -> Bytes {
-        let Incoming(message) = self.rx.pop_front().await;
-        message
+    pub async fn recv(&self) -> Option<Bytes> {
+        let Incoming(message) = self.weak.pop_front().await?;
+        Some(message)
     }
 }
 
@@ -399,15 +410,23 @@ pub struct ChannelResult {
 }
 
 /// Create a channel with unbounded intra-process senders and receivers.
-pub fn unbounded(
+pub(crate) fn unbounded(
     stream: UnixStream,
 ) -> (
     impl Future<Output = ChannelResult>,
+    Handle,
     OutgoingSender,
     IncomingReceiver,
 ) {
     let (tx, outgoing_receiver) = SharedDeque::pair();
     let (incoming_sender, rx) = SharedDeque::pair();
+    let incoming = IncomingReceiver {
+        weak: rx.downgrade(),
+    };
+    let outgoing = OutgoingSender {
+        weak: tx.downgrade(),
+    };
+    let handle = Handle { tx, rx };
 
     (
         async move {
@@ -422,8 +441,9 @@ pub fn unbounded(
                 write_outgoing,
             }
         },
-        OutgoingSender { tx },
-        IncomingReceiver { rx },
+        handle,
+        outgoing,
+        incoming,
     )
 }
 
@@ -448,8 +468,8 @@ mod tests {
         init_log();
         let (stream_a, stream_b) = UnixStream::pair().unwrap();
 
-        let (channel_a, outgoing, _) = unbounded(stream_a);
-        let (channel_b, _, incoming) = unbounded(stream_b);
+        let (channel_a, h_a, outgoing, _) = unbounded(stream_a);
+        let (channel_b, h_b, _, incoming) = unbounded(stream_b);
 
         let executor = ::async_executor::LocalExecutor::new();
 
@@ -457,20 +477,20 @@ mod tests {
             let mut task_a = executor.spawn(channel_a);
             let mut task_b = executor.spawn(channel_b);
 
-            outgoing.send("Hello there!".as_bytes().into());
+            outgoing.send("Hello there!".as_bytes().into()).unwrap();
 
             let message = incoming.recv().await;
-            let message = String::from_utf8(message.into()).unwrap();
+            let message = String::from_utf8(message.unwrap().into()).unwrap();
 
             assert_str_eq!(message, "Hello there!");
 
-            outgoing.send("Hello there2!".as_bytes().into());
+            outgoing.send("Hello there2!".as_bytes().into()).unwrap();
 
             let message = incoming.recv().await;
-            let message = String::from_utf8(message.into()).unwrap();
+            let message = String::from_utf8(message.unwrap().into()).unwrap();
 
             assert_str_eq!(message, "Hello there2!");
-            drop((incoming, outgoing));
+            drop((h_a, h_b));
             ::log::info!("waiting for stop");
 
             task_a.timeout_mut(Duration::from_secs(5)).await.unwrap();

@@ -3,12 +3,14 @@
 use ::core::fmt::Debug;
 use ::std::rc::Rc;
 
+use ::async_executor::LocalExecutor;
+use ::async_net::unix::UnixStream;
 use ::bytes::Bytes;
 use ::katalog_lib_unsync::RwLock;
 use ::rustc_hash::FxHashMap;
 
 use crate::{
-    channel::OutgoingSender,
+    channel::{self, ChannelResult},
     dispatcher::{handler_fn::HandlerFn, register::InitialRegister},
     util::{KeyExtractionError, extract_key_message},
 };
@@ -16,6 +18,7 @@ use crate::{
 mod handler_fn;
 pub mod register;
 
+pub use crate::listener::ListenError;
 pub use handler_fn::{BoundHandlerFn, HandleMessageFuture};
 
 /// Error returned when a message cannot be dispatched due to a handler for it's key not being
@@ -110,34 +113,54 @@ impl Dispatcher {
         Ok(handler.bind(key, message))
     }
 
-    /// Dispatch a handler for a message.
+    /// Run a channel for the given stream.
     ///
-    /// The resulting handler is the future in the [`Ok`] variant
-    /// of the returned [`Result`], in order to run the handler it
-    /// has to be awaited.
-    ///
-    /// # Errors
-    /// If no handler with the given key is managed by this dispatcher.
-    pub async fn dispatch_(
-        &self,
-        key: Bytes,
-        message: Bytes,
-        sender: OutgoingSender,
-    ) -> Result<impl Future<Output = ()>, MissingHandlerError> {
-        let handler = {
-            let handlers = self.handlers.read().await;
-            let Some(handler) = handlers.get(&key) else {
-                return Err(MissingHandlerError { key, message });
-            };
-            handler.clone()
-        };
+    /// Returns a pair of a future driving the channel and a handle to
+    /// the message queues in use by the channel, when the handle is dropped
+    /// the channel start exiting.
+    pub fn run_channel(
+        self,
+        stream: UnixStream,
+    ) -> (impl Future<Output = ()>, crate::channel::Handle) {
+        let (channel, handle, tx, rx) = channel::unbounded(stream);
+        let dispatcher = self;
 
-        Ok(async move {
-            match handler {
-                HandlerFn::NoResponse(handler) => Box::into_pin(handler(message)).await,
-                HandlerFn::WithResponse(handler) => Box::into_pin(handler(message, sender)).await,
-            }
-        })
+        (
+            async move {
+                let ex = LocalExecutor::new();
+                let task = ex.spawn(async move {
+                    let ChannelResult {
+                        read_incoming,
+                        write_outgoing,
+                    } = channel.await;
+                    if let Err(err) = read_incoming {
+                        ::log::error!("channel reader closed with error\n{err}");
+                    }
+                    if let Err(err) = write_outgoing {
+                        ::log::error!("channel writer closed with error\n{err}");
+                    }
+                });
+
+                ex.run(async {
+                    loop {
+                        let Some(message) = rx.recv().await else {
+                            tx.kill_channel();
+                            break;
+                        };
+
+                        match dispatcher.dispatch(message).await {
+                            Ok(handler) => ex.spawn(handler.handle(tx.clone())).detach(),
+                            Err(err) => {
+                                ::log::error!("failed to dispatch handler for message\n{err}")
+                            }
+                        }
+                    }
+                })
+                .await;
+                task.await;
+            },
+            handle,
+        )
     }
 }
 
