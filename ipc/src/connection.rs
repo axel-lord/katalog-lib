@@ -7,6 +7,7 @@ use ::std::{
 };
 
 use ::async_executor::LocalExecutor;
+use ::async_io::Timer;
 use ::async_net::unix::UnixStream;
 use ::katalog_lib_timeout::{Timeout, TimeoutExt};
 
@@ -82,9 +83,12 @@ impl Dispatcher {
 
     /// Connect a channel to a listener at the given path, and drive it.
     ///
+    /// Every time the connection is lost three attempts will be made to connect
+    /// before returning an error.
+    ///
     /// # Errors
     /// If the connection cannot be established.
-    pub async fn connect_to(self, path: &Path) -> Result<(), ConnectError> {
+    pub async fn connect_to(self, path: &Path) -> Result<!, ConnectError> {
         async fn get_stream_file(
             path: &Path,
         ) -> Result<(UnixStream, ::std::fs::File), ConnectError> {
@@ -99,34 +103,54 @@ impl Dispatcher {
             Ok((stream, file))
         }
 
-        let socket_name = ::uuid::Uuid::new_v4().simple().to_string();
-        let socket_path = path.with_file_name(&socket_name);
-        ::std::fs::hard_link(path, socket_path.as_path()).map_err(ConnectError::Link)?;
-        let stream_file = get_stream_file(&socket_path).await;
-        if let Err(err) = ::std::fs::remove_file(&socket_path).map_err(ConnectError::Unlink) {
-            ::log::warn!("could not remove {socket_path:?}\n{err}");
+        async fn establish(path: &Path) -> Result<(UnixStream, ::std::fs::File), ConnectError> {
+            let socket_name = ::uuid::Uuid::new_v4().simple().to_string();
+            let socket_path = path.with_file_name(&socket_name);
+            ::std::fs::hard_link(path, socket_path.as_path()).map_err(ConnectError::Link)?;
+            let stream_file = get_stream_file(&socket_path).await;
+            if let Err(err) = ::std::fs::remove_file(&socket_path).map_err(ConnectError::Unlink) {
+                ::log::warn!("could not remove {socket_path:?}\n{err}");
+            }
+            stream_file
         }
-        let (stream, file) = stream_file?;
-        let (future, handle) = self.connect(stream);
-        let mut future = pin!(future);
+
         loop {
-            match future.timeout_mut(Duration::from_mins(500)).await {
-                Timeout::Timeout => {
-                    let meta = match file.metadata() {
-                        Ok(meta) => meta,
-                        Err(err) => {
-                            ::log::warn!("could not aquire file metadata\n{err}");
-                            break;
+            let dispatcher = self.clone();
+
+            let mut counter = 0;
+            let (stream, file) = loop {
+                counter += 1;
+                match establish(path).await {
+                    Ok(conn) => break conn,
+                    Err(err) => {
+                        if counter >= 3 {
+                            return Err(err);
                         }
-                    };
-                    if meta.nlink() < 1 {
-                        break;
                     }
                 }
-                Timeout::Value(..) => break,
+                Timer::after(Duration::from_millis(30 * counter)).await;
+            };
+
+            let (future, handle) = dispatcher.connect(stream);
+            let mut future = pin!(future);
+            loop {
+                match future.timeout_mut(Duration::from_mins(500)).await {
+                    Timeout::Timeout => {
+                        let meta = match file.metadata() {
+                            Ok(meta) => meta,
+                            Err(err) => {
+                                ::log::warn!("could not aquire file metadata\n{err}");
+                                break;
+                            }
+                        };
+                        if meta.nlink() < 1 {
+                            break;
+                        }
+                    }
+                    Timeout::Value(..) => break,
+                }
             }
+            handle.kill();
         }
-        handle.kill();
-        Ok(())
     }
 }
