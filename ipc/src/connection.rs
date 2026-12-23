@@ -2,6 +2,8 @@
 
 use ::core::{pin::pin, time::Duration};
 use ::std::{
+    fs::{self, File},
+    io,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     path::Path,
 };
@@ -10,6 +12,7 @@ use ::async_executor::LocalExecutor;
 use ::async_io::Timer;
 use ::async_net::unix::UnixStream;
 use ::katalog_lib_timeout::{Timeout, TimeoutExt};
+use ::uuid::Uuid;
 
 use crate::{
     channel::{self, ChannelResult},
@@ -19,18 +22,21 @@ use crate::{
 /// Error returned when failing to connect.
 #[derive(Debug, ::thiserror::Error)]
 pub enum ConnectError {
+    /// The socket could not be found.
+    #[error("could not find the listener socker\n{0}")]
+    NotFound(io::Error),
     /// A hardlink could not be created to the listener file.
     #[error("could not link listener file\n{0}")]
-    Link(::std::io::Error),
+    Link(io::Error),
     /// Socket file link could not be removed.
     #[error("could not remove socket file link\n{0}")]
-    Unlink(::std::io::Error),
+    Unlink(io::Error),
     /// Could not connect to socket.
     #[error("coud not connect to socket\n{0}")]
-    Connect(::std::io::Error),
+    Connect(io::Error),
     /// Socket file could not be opened.
     #[error("could not open socket as file\n{0}")]
-    OpenFile(::std::io::Error),
+    OpenFile(io::Error),
 }
 
 impl Dispatcher {
@@ -88,14 +94,12 @@ impl Dispatcher {
     ///
     /// # Errors
     /// If the connection cannot be established.
-    pub async fn connect_to(self, path: &Path) -> Result<!, ConnectError> {
-        async fn get_stream_file(
-            path: &Path,
-        ) -> Result<(UnixStream, ::std::fs::File), ConnectError> {
+    pub fn connect_to(self, path: &Path) -> impl Future<Output = Result<!, ConnectError>> {
+        async fn get_stream_file(path: &Path) -> Result<(UnixStream, File), ConnectError> {
             let stream = UnixStream::connect(path)
                 .await
                 .map_err(ConnectError::Connect)?;
-            let file = ::std::fs::File::options()
+            let file = File::options()
                 .custom_flags(::libc::O_PATH)
                 .read(true)
                 .open(path)
@@ -103,54 +107,96 @@ impl Dispatcher {
             Ok((stream, file))
         }
 
-        async fn establish(path: &Path) -> Result<(UnixStream, ::std::fs::File), ConnectError> {
-            let socket_name = ::uuid::Uuid::new_v4().simple().to_string();
+        async fn establish(path: &Path) -> Result<(UnixStream, File), ConnectError> {
+            let socket_name = Uuid::new_v4().simple().to_string();
             let socket_path = path.with_file_name(&socket_name);
-            ::std::fs::hard_link(path, socket_path.as_path()).map_err(ConnectError::Link)?;
+            fs::hard_link(path, socket_path.as_path()).map_err(|err| {
+                if matches!(err.kind(), io::ErrorKind::NotFound) {
+                    ConnectError::NotFound(err)
+                } else {
+                    ConnectError::Link(err)
+                }
+            })?;
             let stream_file = get_stream_file(&socket_path).await;
-            if let Err(err) = ::std::fs::remove_file(&socket_path).map_err(ConnectError::Unlink) {
+            if let Err(err) = fs::remove_file(&socket_path).map_err(ConnectError::Unlink) {
                 ::log::warn!("could not remove {socket_path:?}\n{err}");
             }
             stream_file
         }
 
-        loop {
-            let dispatcher = self.clone();
+        async move {
+            loop {
+                let dispatcher = self.clone();
 
-            let mut counter = 0;
-            let (stream, file) = loop {
-                counter += 1;
-                match establish(path).await {
-                    Ok(conn) => break conn,
-                    Err(err) => {
-                        if counter >= 3 {
-                            return Err(err);
+                let mut counter = 0;
+                let (stream, file) = loop {
+                    counter += 1;
+                    match establish(path).await {
+                        Ok(conn) => break conn,
+                        Err(err) => {
+                            if counter >= 3 {
+                                return Err(err);
+                            }
                         }
                     }
-                }
-                Timer::after(Duration::from_millis(30 * counter)).await;
-            };
+                    Timer::after(Duration::from_millis(30 * counter)).await;
+                };
 
-            let (future, handle) = dispatcher.connect(stream);
-            let mut future = pin!(future);
-            loop {
-                match future.timeout_mut(Duration::from_mins(500)).await {
-                    Timeout::Timeout => {
-                        let meta = match file.metadata() {
-                            Ok(meta) => meta,
-                            Err(err) => {
-                                ::log::warn!("could not aquire file metadata\n{err}");
+                let (future, handle) = dispatcher.connect(stream);
+                let mut future = pin!(future);
+                loop {
+                    match future.timeout_mut(Duration::from_mins(500)).await {
+                        Timeout::Timeout => {
+                            let meta = match file.metadata() {
+                                Ok(meta) => meta,
+                                Err(err) => {
+                                    ::log::warn!("could not aquire file metadata\n{err}");
+                                    break;
+                                }
+                            };
+                            if meta.nlink() < 1 {
                                 break;
                             }
-                        };
-                        if meta.nlink() < 1 {
-                            break;
                         }
+                        Timeout::Value(..) => break,
                     }
-                    Timeout::Value(..) => break,
                 }
+                handle.kill();
             }
-            handle.kill();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ::core::assert_matches;
+
+    use ::async_io::block_on;
+    use ::katalog_lib_test_help::Tempdir;
+
+    use super::*;
+
+    #[test]
+    fn connect_to_nothing() {
+        let dir = Tempdir::new();
+        block_on(async {
+            let dispatcher = Dispatcher::default();
+            let path = dir.join("ipc.sock");
+
+            match dispatcher
+                .connect_to(&path)
+                .timeout(Duration::from_millis(200))
+                .await
+            {
+                Timeout::Timeout => panic!("connect_to timed out, should fail"),
+                Timeout::Value(Err(err)) => {
+                    let ConnectError::NotFound(err) = err else {
+                        panic!("error should be ConnectError::NotFound, is {err:?}");
+                    };
+
+                    assert_matches!(err.kind(), ::std::io::ErrorKind::NotFound);
+                }
+            };
+        })
     }
 }

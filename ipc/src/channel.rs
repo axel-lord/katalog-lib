@@ -230,7 +230,7 @@ async fn receive_incoming(
 
 /// Outgoing message.
 #[derive(Debug, Clone)]
-enum Outgoing {
+pub(crate) enum Outgoing {
     /// Send bytes as a message.
     Message(Bytes),
     /// Kill the channel.
@@ -351,6 +351,23 @@ impl Handle {
         drop(rx);
         tx.push_back(Outgoing::Kill);
     }
+
+    /// Send a message through the outgoing sender of the channel.
+    pub fn send(&self, message: Bytes) {
+        self.send_raw(Outgoing::Message(message));
+    }
+
+    /// Send a raw message through the outgoing sender.
+    pub(crate) fn send_raw(&self, message: Outgoing) {
+        self.tx.push_back(message);
+    }
+
+    /// Get an outging sender for this handle.
+    pub fn sender(&self) -> OutgoingSender {
+        OutgoingSender {
+            weak: self.tx.downgrade(),
+        }
+    }
 }
 
 /// Weak outgoing sender which does not contribute
@@ -362,6 +379,17 @@ pub struct OutgoingSender {
 }
 
 impl OutgoingSender {
+    /// Get a pair of a sender and the backing shared deque.
+    pub(crate) fn new() -> (OutgoingSender, SharedDeque<Outgoing>) {
+        let (tx, rx) = SharedDeque::pair();
+        (
+            OutgoingSender {
+                weak: tx.into_weak(),
+            },
+            rx,
+        )
+    }
+
     /// Send a message.
     ///
     /// # Errors
