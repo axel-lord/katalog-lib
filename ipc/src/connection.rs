@@ -15,7 +15,7 @@ use ::katalog_lib_timeout::{Timeout, TimeoutExt};
 use ::uuid::Uuid;
 
 use crate::{
-    channel::{self, ChannelResult},
+    channel::{self, ChannelResult, OutgoingSender},
     dispatcher::Dispatcher,
 };
 
@@ -94,7 +94,13 @@ impl Dispatcher {
     ///
     /// # Errors
     /// If the connection cannot be established.
-    pub fn connect_to(self, path: &Path) -> impl Future<Output = Result<!, ConnectError>> {
+    pub fn connect_to(
+        self,
+        path: &Path,
+    ) -> (
+        impl Future<Output = Result<!, ConnectError>>,
+        OutgoingSender,
+    ) {
         async fn get_stream_file(path: &Path) -> Result<(UnixStream, File), ConnectError> {
             let stream = UnixStream::connect(path)
                 .await
@@ -124,7 +130,9 @@ impl Dispatcher {
             stream_file
         }
 
-        async move {
+        let (tx, rx) = OutgoingSender::new();
+
+        let future = async move {
             loop {
                 let dispatcher = self.clone();
 
@@ -142,28 +150,46 @@ impl Dispatcher {
                     Timer::after(Duration::from_millis(30 * counter)).await;
                 };
 
+                let ex = LocalExecutor::new();
                 let (future, handle) = dispatcher.connect(stream);
+                let tx = handle.sender();
+                let rx = rx.clone();
+
+                ex.spawn(async move {
+                    loop {
+                        let message = rx.pop_front().await;
+                        if tx.send_raw(message).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+
                 let mut future = pin!(future);
-                loop {
-                    match future.timeout_mut(Duration::from_mins(500)).await {
-                        Timeout::Timeout => {
-                            let meta = match file.metadata() {
-                                Ok(meta) => meta,
-                                Err(err) => {
-                                    ::log::warn!("could not aquire file metadata\n{err}");
+                ex.run(async move {
+                    loop {
+                        match future.timeout_mut(Duration::from_mins(500)).await {
+                            Timeout::Timeout => {
+                                let meta = match file.metadata() {
+                                    Ok(meta) => meta,
+                                    Err(err) => {
+                                        ::log::warn!("could not aquire file metadata\n{err}");
+                                        break;
+                                    }
+                                };
+                                if meta.nlink() < 1 {
                                     break;
                                 }
-                            };
-                            if meta.nlink() < 1 {
-                                break;
                             }
+                            Timeout::Value(..) => break,
                         }
-                        Timeout::Value(..) => break,
                     }
-                }
+                })
+                .await;
                 handle.kill();
             }
-        }
+        };
+        (future, tx)
     }
 }
 
@@ -183,11 +209,9 @@ mod tests {
             let dispatcher = Dispatcher::default();
             let path = dir.join("ipc.sock");
 
-            match dispatcher
-                .connect_to(&path)
-                .timeout(Duration::from_millis(200))
-                .await
-            {
+            let (conn, _) = dispatcher.connect_to(&path);
+
+            match conn.timeout(Duration::from_millis(200)).await {
                 Timeout::Timeout => panic!("connect_to timed out, should fail"),
                 Timeout::Value(Err(err)) => {
                     let ConnectError::NotFound(err) = err else {

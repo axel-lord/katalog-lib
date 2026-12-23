@@ -390,18 +390,21 @@ impl OutgoingSender {
         )
     }
 
+    /// Send a raw message.
+    pub(crate) fn send_raw(&self, message: Outgoing) -> Result<(), Outgoing> {
+        self.weak.push_back(message)
+    }
+
     /// Send a message.
     ///
     /// # Errors
     /// If there are no receivers the message is returned.
     pub fn send(&self, message: Bytes) -> Result<(), Bytes> {
-        if let Err(message) = self.weak.push_back(Outgoing::Message(message)) {
-            let Outgoing::Message(message) = message else {
-                unreachable!()
-            };
-            return Err(message);
+        match self.send_raw(Outgoing::Message(message)) {
+            Ok(_) => Ok(()),
+            Err(Outgoing::Message(message)) => Err(message),
+            Err(..) => unreachable!(),
         }
-        Ok(())
     }
 
     /// Send a kill message to the channel.
