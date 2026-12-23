@@ -224,14 +224,14 @@ pub struct WeakPopFront<T> {
 impl<T> Future for WeakPopFront<T> {
     type Output = Option<T>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let Some(deque) = self.deque.upgrade() else {
             return Poll::Ready(None);
         };
         if let Some(value) = deque.try_pop_front() {
             return Poll::Ready(Some(value));
         };
-        deque.waker_set().update(&self.id, cx.waker());
+        deque.waker_set().update(&mut self.id, cx.waker());
         Poll::Pending
     }
 }
@@ -258,14 +258,14 @@ pub struct WeakPopBack<T> {
 impl<T> Future for WeakPopBack<T> {
     type Output = Option<T>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let Some(deque) = self.deque.upgrade() else {
             return Poll::Ready(None);
         };
         if let Some(value) = deque.try_pop_back() {
             return Poll::Ready(Some(value));
         };
-        deque.waker_set().update(&self.id, cx.waker());
+        deque.waker_set().update(&mut self.id, cx.waker());
         Poll::Pending
     }
 }
