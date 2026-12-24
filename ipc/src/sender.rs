@@ -1,6 +1,7 @@
 //! [Sender] impl
 
 use ::bytes::BufMut;
+use ::katalog_lib_label::Label;
 use ::serde::Serialize;
 
 use crate::{
@@ -22,6 +23,20 @@ pub struct Message<'a, T: ?Sized> {
     pub key: &'a [u8],
     /// Body of message.
     pub body: &'a T,
+}
+
+impl<'a, T: ?Sized> Message<'a, T> {
+    /// Create a message according to a label type, with
+    /// the label as key.
+    pub const fn with_label<L>(body: &'a T) -> Self
+    where
+        L: Label<&'a [u8], Target = T>,
+    {
+        Self {
+            key: L::LABEL,
+            body,
+        }
+    }
 }
 
 impl<T> Copy for Message<'_, T> {}
