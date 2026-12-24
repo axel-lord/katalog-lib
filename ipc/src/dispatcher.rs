@@ -105,6 +105,15 @@ pub enum DispatchError {
     KeyExtraction(#[from] KeyExtractionError),
 }
 
+/// Inner state of dispatcher.
+#[derive(Debug, Default)]
+struct DispatcherInner {
+    /// Handlers for dispatcher.
+    handlers: FxHashMap<Bytes, HandlerFn>,
+    /// Fallback handler, if any.
+    fallback: Option<HandlerFn>,
+}
+
 /// Dispatcher for incoming messages.
 ///
 /// Internally the dispatcher uses reference counting, and
@@ -113,18 +122,27 @@ pub enum DispatchError {
 /// all clones.
 #[derive(Clone, Default)]
 pub struct Dispatcher {
-    /// Registered handlers for dispatcher.
-    handlers: Rc<RwLock<FxHashMap<Bytes, HandlerFn>>>,
+    /// inner state.
+    inner: Rc<RwLock<DispatcherInner>>,
 }
 
 impl Dispatcher {
     /// Register a handler.
     pub async fn register<F>(&self, f: F)
     where
-        F: for<'a> FnOnce(InitialRegister<'a>) -> register::Finished,
+        F: FnOnce(InitialRegister) -> register::Finished,
     {
-        let mut handlers = self.handlers.write().await;
-        f(InitialRegister::new(&mut handlers));
+        let register::Finished { key, handler } = f(InitialRegister::new());
+        self.inner.write().await.handlers.insert(key, handler);
+    }
+
+    /// Register a fallback handler.
+    pub async fn register_fallback<F>(&self, f: F)
+    where
+        F: FnOnce(InitialRegister<register::WithKey>) -> register::Finished,
+    {
+        let register::Finished { key: _, handler } = f(InitialRegister::new().key(Bytes::new()));
+        self.inner.write().await.fallback = Some(handler);
     }
 
     /// Remove a handler from the dispatcher.
@@ -132,35 +150,51 @@ impl Dispatcher {
     /// If the handler was registered `true` is returned,
     /// otherwise `false` is returned.
     pub async fn remove(&self, key: &[u8]) -> bool {
-        let mut handlers = self.handlers.write().await;
-        handlers.remove(key).is_some()
+        self.inner.write().await.handlers.remove(key).is_some()
+    }
+
+    /// Remove fallback handler from the dispatcher.
+    ///
+    /// If the handler was registered `true` is returned,
+    /// otherwise `false` is returned.
+    pub async fn remove_fallback(&self) -> bool {
+        self.inner.write().await.fallback.take().is_some()
     }
 
     /// Returns `true` if a handler for the given key is registered,
     /// otherwise `false`.
     pub async fn has_handler(&self, key: &[u8]) -> bool {
-        let handlers = self.handlers.read().await;
-        handlers.contains_key(key)
+        self.inner.read().await.handlers.contains_key(key)
     }
 
-    /// Get handler with the given key.
+    /// Returns `true` if the dispatcher has a fallback handler
+    /// registered, otherwise `false`.
+    pub async fn has_fallback(&self) -> bool {
+        self.inner.read().await.fallback.is_some()
+    }
+
+    /// Get handler with the given key, or fallback handler if there is no handler
+    /// with the key.
     async fn get_handler(
         &self,
         key: Bytes,
         message: Bytes,
     ) -> Result<(HandlerFn, Bytes), MissingHandlerError> {
-        let handlers = self.handlers.read().await;
-        let Some(handler) = handlers.get(&key) else {
-            return Err(MissingHandlerError { key, message });
-        };
-        Ok((handler.clone(), message))
+        let inner = self.inner.read().await;
+        if let Some(handler) = inner.handlers.get(&key).cloned() {
+            Ok((handler, message))
+        } else if let Some(handler) = inner.fallback.clone() {
+            Ok((handler, message))
+        } else {
+            Err(MissingHandlerError { key, message })
+        }
     }
 
     /// Dispatch a [BoundHandlerFn] by reading the key and content from `message`.
     ///
     /// # Errors
     /// If the key of the message can't be extracted.
-    /// Or if no dispatcher exists for the key of the message.
+    /// Or if no dispatcher exists for the key of the message and no fallback handler is set.
     pub(crate) async fn dispatch(&self, message: Bytes) -> Result<BoundHandlerFn, DispatchError> {
         let (key, message) = extract_key_message(message)?;
         let (handler, message) = self.get_handler(key.clone(), message).await?;
@@ -441,10 +475,10 @@ impl Debug for Dispatcher {
     fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
         f.debug_struct("Dispatcher")
             .field(
-                "handlers",
+                "inner",
                 &::core::fmt::from_fn(|f| {
-                    if let Some(handlers) = self.handlers.try_read() {
-                        f.debug_set().entries(handlers.keys()).finish()
+                    if let Some(inner) = self.inner.try_read() {
+                        <DispatcherInner as Debug>::fmt(&inner, f)
                     } else {
                         f.write_str("<could not aquire lock>")
                     }
