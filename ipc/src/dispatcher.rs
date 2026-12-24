@@ -2,7 +2,7 @@
 
 use ::core::{cell::RefCell, fmt::Debug, mem::DropGuard, pin::pin, time::Duration};
 use ::std::{
-    collections::btree_map::BTreeMap,
+    collections::{HashMap, btree_map::BTreeMap},
     fs::{self, File},
     io,
     os::unix::fs::{MetadataExt, OpenOptionsExt},
@@ -16,7 +16,6 @@ use ::async_net::unix::{UnixListener, UnixStream};
 use ::bytes::Bytes;
 use ::katalog_lib_timeout::{Timeout, TimeoutExt};
 use ::katalog_lib_unsync::{RwLock, SharedDeque};
-use ::rustc_hash::FxHashMap;
 use ::uuid::Uuid;
 
 use crate::{
@@ -105,13 +104,43 @@ pub enum DispatchError {
     KeyExtraction(#[from] KeyExtractionError),
 }
 
-/// Inner state of dispatcher.
-#[derive(Debug, Default)]
-struct DispatcherInner {
+/// Builder for a dispatcher, allows registering handlers
+/// and a fallback without async code.
+#[derive(Debug, Clone, Default)]
+pub struct DispatcherBuilder {
     /// Handlers for dispatcher.
-    handlers: FxHashMap<Bytes, HandlerFn>,
+    handlers: HashMap<Bytes, HandlerFn>,
     /// Fallback handler, if any.
     fallback: Option<HandlerFn>,
+}
+
+impl DispatcherBuilder {
+    /// Add a handler to dispatcher.
+    pub fn handler<F>(mut self, f: F) -> Self
+    where
+        F: FnOnce(InitialRegister) -> register::Finished,
+    {
+        let register::Finished { key, handler } = f(InitialRegister::new());
+        self.handlers.insert(key, handler);
+        self
+    }
+
+    /// Add a fallback to dispatcher.
+    pub fn fallback<F>(mut self, f: F) -> Self
+    where
+        F: FnOnce(InitialRegister<register::WithKey>) -> register::Finished,
+    {
+        let register::Finished { key: _, handler } = f(InitialRegister::new().key(Bytes::new()));
+        self.fallback = Some(handler);
+        self
+    }
+
+    /// Finish building dispatcher.
+    pub fn finish(self) -> Dispatcher {
+        Dispatcher {
+            inner: Rc::new(RwLock::new(self)),
+        }
+    }
 }
 
 /// Dispatcher for incoming messages.
@@ -123,26 +152,40 @@ struct DispatcherInner {
 #[derive(Clone, Default)]
 pub struct Dispatcher {
     /// inner state.
-    inner: Rc<RwLock<DispatcherInner>>,
+    inner: Rc<RwLock<DispatcherBuilder>>,
 }
 
 impl Dispatcher {
+    /// Create a new [DispatcherBuilder].
+    pub fn builder() -> DispatcherBuilder {
+        DispatcherBuilder {
+            handlers: HashMap::new(),
+            fallback: None,
+        }
+    }
+
     /// Register a handler.
-    pub async fn register<F>(&self, f: F)
+    ///
+    /// Returns `self` to allow for chaining.
+    pub async fn register<F>(&self, f: F) -> &Self
     where
         F: FnOnce(InitialRegister) -> register::Finished,
     {
         let register::Finished { key, handler } = f(InitialRegister::new());
         self.inner.write().await.handlers.insert(key, handler);
+        self
     }
 
     /// Register a fallback handler.
-    pub async fn register_fallback<F>(&self, f: F)
+    ///
+    /// Returns `self` to allow for chaining.
+    pub async fn register_fallback<F>(&self, f: F) -> &Self
     where
         F: FnOnce(InitialRegister<register::WithKey>) -> register::Finished,
     {
         let register::Finished { key: _, handler } = f(InitialRegister::new().key(Bytes::new()));
         self.inner.write().await.fallback = Some(handler);
+        self
     }
 
     /// Remove a handler from the dispatcher.
@@ -242,7 +285,7 @@ impl Dispatcher {
                     }
                 })
                 .await;
-                task.await;
+                ex.run(task).await;
             },
             handle,
         )
@@ -256,7 +299,7 @@ impl Dispatcher {
     /// # Errors
     /// If the connection cannot be established.
     pub fn connect_to(
-        &self,
+        self,
         path: &Path,
     ) -> (impl Future<Output = Result<!, ConnectError>>, Sender) {
         async fn get_stream_file(path: &Path) -> Result<(UnixStream, File), ConnectError> {
@@ -289,7 +332,7 @@ impl Dispatcher {
         }
 
         let (tx, rx) = OutgoingSender::new();
-        let dispatcher = Dispatcher::clone(self);
+        let dispatcher = self;
 
         let future = async move {
             loop {
@@ -366,7 +409,7 @@ impl Dispatcher {
         let tasks = Rc::new(RefCell::new(BTreeMap::new()));
         let ex = LocalExecutor::new();
 
-        {
+        let receive = {
             let tasks = Rc::clone(&tasks);
             ex.spawn(async move {
                 loop {
@@ -379,49 +422,53 @@ impl Dispatcher {
                     }
                 }
             })
-            .detach();
-        }
+        };
 
-        let err = loop {
-            counter += 1;
-            let mut conn = pin!(listener.accept());
-            let conn = loop {
-                match conn.timeout_mut(Duration::from_millis(500)).await {
-                    Timeout::Timeout => {
-                        if let Some(file) = &file {
-                            match file.metadata() {
-                                Ok(meta) => {
-                                    if meta.nlink() < 1 {
-                                        break Err(ListenError::Unlinked);
+        let err = ex
+            .run(async {
+                loop {
+                    counter += 1;
+                    let mut conn = pin!(listener.accept());
+                    let conn = loop {
+                        match conn.timeout_mut(Duration::from_millis(500)).await {
+                            Timeout::Timeout => {
+                                if let Some(file) = &file {
+                                    match file.metadata() {
+                                        Ok(meta) => {
+                                            if meta.nlink() < 1 {
+                                                break Err(ListenError::Unlinked);
+                                            }
+                                        }
+                                        Err(err) => {
+                                            ::log::warn!("could not aquire file metadata\n{err}");
+                                            break Err(ListenError::Metadata(err));
+                                        }
                                     }
                                 }
-                                Err(err) => {
-                                    ::log::warn!("could not aquire file metadata\n{err}");
-                                    break Err(ListenError::Metadata(err));
-                                }
                             }
+                            Timeout::Value(conn) => break conn.map_err(ListenError::Accept),
                         }
-                    }
-                    Timeout::Value(conn) => break conn.map_err(ListenError::Accept),
+                    };
+
+                    let (stream, _addr) = match conn {
+                        Ok(conn) => conn,
+                        Err(err) => break err,
+                    };
+
+                    let (future, handle) = dispatcher.clone().connect(stream);
+                    let task = {
+                        let tasks = Rc::clone(&tasks);
+                        ex.spawn(async move {
+                            future.await;
+                            tasks.borrow_mut().remove(&counter);
+                        })
+                    };
+
+                    tasks.borrow_mut().insert(counter, (task, Some(handle)));
                 }
-            };
-
-            let (stream, _addr) = match conn {
-                Ok(conn) => conn,
-                Err(err) => break err,
-            };
-
-            let (future, handle) = dispatcher.clone().connect(stream);
-            let task = {
-                let tasks = Rc::clone(&tasks);
-                ex.spawn(async move {
-                    future.await;
-                    tasks.borrow_mut().remove(&counter);
-                })
-            };
-
-            tasks.borrow_mut().insert(counter, (task, Some(handle)));
-        };
+            })
+            .await;
+        drop(receive);
 
         loop {
             let Some((_, (task, handle))) = tasks.borrow_mut().pop_last() else {
@@ -445,9 +492,9 @@ impl Dispatcher {
     /// # Errors
     /// If the listener cannot be created.
     /// Or if connections can no longer be accepted.
-    pub fn listen_at(&self, path: &Path) -> (impl Future<Output = Result<!, ListenError>>, Sender) {
+    pub fn listen_at(self, path: &Path) -> (impl Future<Output = Result<!, ListenError>>, Sender) {
         let (tx, rx) = OutgoingSender::new();
-        let dispatcher = Dispatcher::clone(self);
+        let dispatcher = self;
         let future = async move {
             let socket_name = Uuid::new_v4().simple().to_string();
             let socket_path = DropGuard::new(path.with_file_name(&socket_name), |path| {
@@ -469,6 +516,11 @@ impl Dispatcher {
         let tx = Sender::new(tx);
         (future, tx)
     }
+
+    /// Create a deep clone of `self`, with the same handlers and fallback.
+    pub async fn deep_clone(&self) -> Self {
+        self.inner.read().await.clone().finish()
+    }
 }
 
 impl Debug for Dispatcher {
@@ -478,7 +530,7 @@ impl Debug for Dispatcher {
                 "inner",
                 &::core::fmt::from_fn(|f| {
                     if let Some(inner) = self.inner.try_read() {
-                        <DispatcherInner as Debug>::fmt(&inner, f)
+                        <DispatcherBuilder as Debug>::fmt(&inner, f)
                     } else {
                         f.write_str("<could not aquire lock>")
                     }
@@ -490,15 +542,20 @@ impl Debug for Dispatcher {
 
 #[cfg(test)]
 mod tests {
-    use ::core::assert_matches;
+    use ::core::{assert_matches, cell::Cell, panic};
 
     use ::async_io::block_on;
-    use ::katalog_lib_test_help::Tempdir;
+    use ::katalog_lib_test_help::{Tempdir, init_log};
+    use ::pretty_assertions::assert_eq;
+
+    use crate::Message;
 
     use super::*;
 
     #[test]
     fn connect_to_nothing() {
+        init_log();
+
         let dir = Tempdir::new();
         block_on(async {
             let dispatcher = Dispatcher::default();
@@ -521,15 +578,17 @@ mod tests {
 
     #[test]
     fn create_listener_at() {
+        init_log();
+
         let dir = Tempdir::new();
         let path = dir.join("listener.sock");
-        let dispatcher = Dispatcher::default();
 
         let ex = LocalExecutor::new();
-        let (listen_at, _) = dispatcher.listen_at(&path);
-        let task = ex.spawn(listen_at);
+        let (listen_at, _) = Dispatcher::default().listen_at(&path);
+
+        let listen_at = ex.spawn(listen_at);
         block_on(ex.run(async {
-            match task.timeout(Duration::from_millis(700)).await {
+            match listen_at.timeout(Duration::from_millis(700)).await {
                 Timeout::Timeout => {}
                 Timeout::Value(Err(err)) => panic!("listener did not time out, {err}"),
             }
@@ -538,18 +597,20 @@ mod tests {
 
     #[test]
     fn remove_listener() {
+        init_log();
+
         let dir = Tempdir::new();
         let path = dir.join("listener.sock");
-        let dispatcher = Dispatcher::default();
 
         let ex = LocalExecutor::new();
-        let (listen_at, _) = dispatcher.listen_at(&path);
-        let task = ex.spawn(listen_at);
+        let (listen_at, _) = Dispatcher::default().listen_at(&path);
+
+        let listen_at = ex.spawn(listen_at);
         block_on(ex.run(async {
             Timer::after(Duration::from_millis(100)).await;
             ::std::fs::remove_file(&path).unwrap();
 
-            match task.timeout(Duration::from_millis(510)).await {
+            match listen_at.timeout(Duration::from_millis(510)).await {
                 Timeout::Timeout => panic!("Task timed out before closing"),
                 Timeout::Value(Err(err)) => assert_matches!(err, ListenError::Unlinked),
             }
@@ -558,12 +619,14 @@ mod tests {
 
     #[test]
     fn create_and_connect() {
+        init_log();
+
         let dir = Tempdir::new();
         let path = dir.join("listener.sock");
-        let dispatcher = Dispatcher::default();
+
         let ex = LocalExecutor::new();
-        let (listen_at, _) = dispatcher.listen_at(&path);
-        let (conn, _) = dispatcher.connect_to(&path);
+        let (listen_at, _) = Dispatcher::default().listen_at(&path);
+        let (conn, _) = Dispatcher::default().connect_to(&path);
 
         let listen_at = ex.spawn(listen_at.timeout(Duration::from_millis(700)));
         let conn = ex.spawn(conn.timeout(Duration::from_millis(700)));
@@ -586,5 +649,75 @@ mod tests {
                 }
             }
         }))
+    }
+
+    #[test]
+    fn send_receive() {
+        const KEY1: &str = "key-1";
+        const KEY2: &str = "key-2";
+
+        init_log();
+
+        let dir = Tempdir::new();
+        let path = dir.join("listener.sock");
+
+        let recv_1 = Rc::new(Cell::new(false));
+        let recv_2 = Rc::new(Cell::new(false));
+
+        let ex = LocalExecutor::new();
+
+        let recv = Rc::clone(&recv_1);
+        let (listen_at, broadcast) = Dispatcher::builder()
+            .handler(|r| {
+                r.static_key(KEY1.as_bytes()).deserialize_message().handler(
+                    async move |message: String| {
+                        assert_eq!(message.as_str(), "Message From Connection");
+                        recv.set(true);
+                    },
+                )
+            })
+            .fallback(|r| r.handler(async |m| panic!("unknown message {m:?}")))
+            .finish()
+            .listen_at(&path);
+
+        let recv = Rc::clone(&recv_2);
+        let (conn, send) = Dispatcher::builder()
+            .handler(|r| {
+                r.static_key(KEY2.as_bytes()).deserialize_message().handler(
+                    async move |message: u32| {
+                        assert_eq!(message, u32::MAX / 2);
+                        recv.set(true);
+                    },
+                )
+            })
+            .fallback(|r| r.handler(async |m| panic!("unknown message {m:?}")))
+            .finish()
+            .connect_to(&path);
+
+        let listen_at = ex.spawn(listen_at.timeout(Duration::from_millis(700)));
+        let conn = ex.spawn(conn.timeout(Duration::from_millis(700)));
+
+        block_on(ex.run(async {
+            Timer::after(Duration::from_millis(50)).await;
+
+            let body = &(u32::MAX / 2);
+            let result = broadcast.send_serialized(Message {
+                key: KEY2.as_bytes(),
+                body,
+            });
+
+            assert_matches!(result, Ok(..));
+            let body = &String::from("Message From Connection");
+            let result = send.send_serialized(Message {
+                key: KEY1.as_bytes(),
+                body,
+            });
+            assert_matches!(result, Ok(..));
+
+            assert_matches!(listen_at.await, Timeout::Timeout);
+            assert_matches!(conn.await, Timeout::Timeout);
+        }));
+
+        assert_eq!((recv_1.get(), recv_2.get()), (true, true));
     }
 }

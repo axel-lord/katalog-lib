@@ -477,17 +477,10 @@ pub(crate) fn unbounded(
 mod tests {
     use ::core::time::Duration;
 
+    use ::katalog_lib_test_help::init_log;
     use ::pretty_assertions::*;
 
     use super::*;
-
-    /// Initialize the loger.
-    fn init_log() {
-        _ = ::env_logger::builder()
-            .filter_level(::log::LevelFilter::Info)
-            .is_test(true)
-            .try_init();
-    }
 
     #[test]
     fn simple_sync_test() {

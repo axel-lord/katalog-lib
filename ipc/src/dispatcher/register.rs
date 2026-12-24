@@ -153,17 +153,26 @@ impl<R> Register<NoKey, ForwardBytes, R> {
     /// Set key from label and message type to deserialize to label target.
     pub fn label<L>(self) -> Register<WithKey, Deserialize<L::Target>, R>
     where
-        L: Label<&'static str>,
+        L: Label<&'static [u8]>,
         L::Target: for<'de> ::serde::Deserialize<'de>,
     {
         self.static_key(L::LABEL).message_()
     }
+
+    /// Set key from label and message type to deserialize to label target.
+    pub fn str_label<L>(self) -> Register<WithKey, Deserialize<L::Target>, R>
+    where
+        L: Label<&'static str>,
+        L::Target: for<'de> ::serde::Deserialize<'de>,
+    {
+        self.static_key(L::LABEL.as_bytes()).message_()
+    }
 }
 
 impl<M, R> Register<NoKey, M, R> {
-    /// Set a static string for key.
-    pub fn static_key(self, key: &'static str) -> Register<WithKey, M, R> {
-        self.key_(Bytes::from_static(key.as_bytes()))
+    /// Set a static key.
+    pub fn static_key(self, key: &'static [u8]) -> Register<WithKey, M, R> {
+        self.key_(Bytes::from_static(key))
     }
 
     /// Set key.

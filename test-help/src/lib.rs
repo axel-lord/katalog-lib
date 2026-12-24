@@ -42,3 +42,11 @@ impl Drop for Tempdir {
         _ = ::std::fs::remove_dir_all(&self.path);
     }
 }
+
+/// Initialize a logger.
+pub fn init_log() {
+    _ = ::env_logger::builder()
+        .filter_level(::log::LevelFilter::Info)
+        .is_test(true)
+        .try_init();
+}

@@ -1,6 +1,6 @@
 [workspace]
-members = ["ipc",
-	"katalog-lib", "label", "test-help", "timeout", "unsync",
+members = [
+	"ipc", "katalog-lib", "label", "test-help", "timeout", "unsync",
 ]
 resolver = "2"
 default-members = ["katalog-lib"]
@@ -40,7 +40,6 @@ katalog-lib-timeout = { path = "timeout" }
 log = "0.4.35"
 pretty_assertions = "1.4.1"
 rmp-serde = "1.3.1"
-rustc-hash = "2.1.4"
 serde = "1.0.230"
 thiserror = "2.0.21"
 async-executor = "1.14.1"
