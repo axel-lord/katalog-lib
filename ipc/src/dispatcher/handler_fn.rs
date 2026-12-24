@@ -1,19 +1,18 @@
 //! Handler function impls.
 
 use ::core::{fmt::Debug, pin::Pin};
-use ::std::sync::Arc;
+use ::std::rc::Rc;
 
 use ::bytes::Bytes;
-use ::futures_lite::FutureExt;
+use ::futures_lite::{FutureExt, future::BoxedLocal};
 
 use crate::channel::OutgoingSender;
 
 /// Handler function not expecting to respond.
-type NoResponseHandlerFn = Arc<dyn 'static + Fn(Bytes) -> Box<dyn Future<Output = ()>>>;
+type NoResponseHandlerFn = Rc<dyn 'static + Fn(Bytes) -> BoxedLocal<()>>;
 
 /// Handler function expecting to respond in some way.
-type WithResponseHandlerFn =
-    Arc<dyn 'static + Fn(Bytes, OutgoingSender) -> Box<dyn Future<Output = ()>>>;
+type WithResponseHandlerFn = Rc<dyn 'static + Fn(Bytes, OutgoingSender) -> BoxedLocal<()>>;
 
 /// Dispatch handler.
 #[derive(Clone)]
@@ -21,7 +20,6 @@ pub(crate) enum HandlerFn {
     /// Handler does not expect to respond.
     NoResponse(NoResponseHandlerFn),
     /// Handler expects responding.
-    #[expect(dead_code, reason = "handlers with responses not yet constructable")]
     WithResponse(WithResponseHandlerFn),
 }
 
@@ -96,16 +94,13 @@ pub(crate) struct HandleMessageFuture {
     /// Key of handler.
     key: Bytes,
     /// Wrapped future.
-    future: Pin<Box<dyn Future<Output = ()>>>,
+    future: BoxedLocal<()>,
 }
 
 impl HandleMessageFuture {
     /// Construct a new instance.
-    fn new(key: Bytes, future: Box<dyn Future<Output = ()>>) -> Self {
-        Self {
-            key,
-            future: Box::into_pin(future),
-        }
+    fn new(key: Bytes, future: BoxedLocal<()>) -> Self {
+        Self { key, future }
     }
 }
 

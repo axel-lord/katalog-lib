@@ -4,12 +4,12 @@
 //! the typestate builder.
 
 use ::core::{fmt::Debug, marker::PhantomData};
-use ::std::sync::Arc;
+use ::std::rc::Rc;
 
 use ::bytes::Bytes;
 use ::katalog_lib_label::Label;
 
-use crate::dispatcher::handler_fn::HandlerFn;
+use crate::{Sender, dispatcher::handler_fn::HandlerFn};
 
 mod private {
     //! Implementation detail to seal classes.
@@ -195,16 +195,42 @@ where
             key: WithKey { key },
             ..
         } = self;
-        let handler = Arc::new(handler);
+        let handler = Rc::new(handler);
 
         Finished {
             key: key.clone(),
-            handler: HandlerFn::NoResponse(Arc::new(move |message| {
-                let handler = Arc::clone(&handler);
+            handler: HandlerFn::NoResponse(Rc::new(move |message| {
+                let handler = Rc::clone(&handler);
                 let key = key.clone();
-                Box::new(async move {
+                Box::pin(async move {
                     if let Some(message) = M::transform(&key, message, private::Token) {
                         handler(message).await;
+                    }
+                })
+            })),
+        }
+    }
+
+    /// Assign a handler returning a response.
+    pub fn handler_with_response<H>(self, handler: H) -> Finished
+    where
+        H: 'static + AsyncFn(M::Output, Sender),
+    {
+        let Self {
+            key: WithKey { key },
+            ..
+        } = self;
+        let handler = Rc::new(handler);
+
+        Finished {
+            key: key.clone(),
+            handler: HandlerFn::WithResponse(Rc::new(move |message, sender| {
+                let handler = Rc::clone(&handler);
+                let sender = Sender::new(sender);
+                let key = key.clone();
+                Box::pin(async move {
+                    if let Some(message) = M::transform(&key, message, private::Token) {
+                        handler(message, sender).await;
                     }
                 })
             })),
