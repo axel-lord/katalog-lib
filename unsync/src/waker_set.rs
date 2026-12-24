@@ -1,14 +1,15 @@
 //! A set of wakers.
 
 use ::alloc::collections::btree_map::{BTreeMap, Entry};
-use ::core::{cell::Cell, fmt::Debug, task::Waker};
+use ::core::{cell::Cell, fmt::Debug, num::NonZero, task::Waker};
 
 use crate::with_cell_value;
 
 /// Id of a waker.
+#[derive(Debug)]
 pub struct WakerId {
     /// Inner value.
-    inner: Cell<u64>,
+    inner: Option<NonZero<u64>>,
 }
 
 impl WakerId {
@@ -18,38 +19,12 @@ impl WakerId {
     /// has been used with a [WakerSet] it should not
     /// be used with another set.
     pub const fn new() -> Self {
-        Self {
-            inner: Cell::new(0),
-        }
+        Self { inner: None }
     }
 
     /// The id has not yet been used with a [WakerSet].
     pub const fn is_unset(&self) -> bool {
-        self.inner.get() == 0
-    }
-
-    /// Set the value of the id.
-    fn set(&self, value: u64) {
-        self.inner.set(value);
-    }
-
-    /// Get the value of the id.
-    const fn get(&self) -> u64 {
-        self.inner.get()
-    }
-}
-
-impl Debug for WakerId {
-    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_tuple("WakerId")
-            .field(&::core::fmt::from_fn(|f| {
-                if self.inner.get() == 0 {
-                    f.write_str("<unset>")
-                } else {
-                    Debug::fmt(&self.inner.get(), f)
-                }
-            }))
-            .finish()
+        self.inner.is_none()
     }
 }
 
@@ -66,22 +41,26 @@ impl Default for WakerId {
 /// When dropped all [wake][Waker::wake] is called for every waker.
 pub struct WakerSet {
     /// Counter used to grab new ids.
-    counter: Cell<u64>,
+    counter: Cell<NonZero<u64>>,
     /// Available wakers.
-    wakers: Cell<BTreeMap<u64, Waker>>,
+    wakers: Cell<BTreeMap<NonZero<u64>, Waker>>,
 }
 
 impl WakerSet {
     /// Increment the waker counter and get the new value.
-    fn incr(&self) -> u64 {
-        self.counter.update(|i| i + 1);
-        self.counter.get()
+    fn incr(&self) -> NonZero<u64> {
+        let value = self.counter.get();
+        if value == NonZero::<u64>::MAX {
+            panic!("wakerset counter reached max value {}", u64::MAX);
+        }
+        self.counter.update(|i| i.saturating_add(1));
+        value
     }
 
     /// Create a new waker set.
     pub const fn new() -> Self {
         Self {
-            counter: Cell::new(0),
+            counter: Cell::new(const { NonZero::new(1u64).unwrap() }),
             wakers: Cell::new(BTreeMap::new()),
         }
     }
@@ -89,7 +68,7 @@ impl WakerSet {
     /// get the current value of the counter.
     ///
     /// Intended for debug purposes.
-    pub const fn counter(&self) -> u64 {
+    pub const fn counter(&self) -> NonZero<u64> {
         self.counter.get()
     }
 
@@ -105,19 +84,15 @@ impl WakerSet {
 
     /// Remove a waker from the set.
     pub fn remove(&self, id: &WakerId) {
-        if !id.is_unset() {
-            with_cell_value(&self.wakers, |wakers| wakers.remove(&id.get()));
+        if let Some(id) = id.inner {
+            with_cell_value(&self.wakers, |wakers| wakers.remove(&id));
         }
     }
 
     /// Update the waker with the given id.
-    pub fn update(&self, id: &WakerId, waker: &Waker) {
-        if id.is_unset() {
-            let new_id = self.incr();
-            with_cell_value(&self.wakers, |wakers| wakers.insert(new_id, waker.clone()));
-            id.set(new_id);
-        } else {
-            with_cell_value(&self.wakers, |wakers| match wakers.entry(id.get()) {
+    pub fn update(&self, id: &mut WakerId, waker: &Waker) {
+        if let Some(id) = id.inner {
+            with_cell_value(&self.wakers, |wakers| match wakers.entry(id) {
                 Entry::Vacant(entry) => {
                     entry.insert(waker.clone());
                 }
@@ -125,6 +100,10 @@ impl WakerSet {
                     entry.get_mut().clone_from(waker);
                 }
             })
+        } else {
+            let new_id = self.incr();
+            with_cell_value(&self.wakers, |wakers| wakers.insert(new_id, waker.clone()));
+            id.inner = Some(new_id);
         }
     }
 

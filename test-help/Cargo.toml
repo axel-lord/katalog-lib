@@ -1,0 +1,12 @@
+[package]
+name = "katalog-lib-test-help"
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+version.workspace = true
+
+[dependencies]
+uuid = { version = "1.29.3", features = ["v4"] }
+
+[lints]
+workspace = true

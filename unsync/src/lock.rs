@@ -126,11 +126,11 @@ pub struct Aquire<'t, T> {
 impl<'t, T> Future for Aquire<'t, T> {
     type Output = LockGuard<'t, T>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match self.lock.try_lock() {
             Some(guard) => Poll::Ready(guard),
             None => {
-                self.lock.wakers.update(&self.id, cx.waker());
+                self.lock.wakers.update(&mut self.id, cx.waker());
                 Poll::Pending
             }
         }
@@ -155,11 +155,12 @@ pub struct AquireRc<T> {
 impl<T> Future for AquireRc<T> {
     type Output = LockGuardRc<T>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match self.lock.try_lock_rc() {
             Some(guard) => Poll::Ready(guard),
             None => {
-                self.lock.wakers.update(&self.id, cx.waker());
+                let Self { lock, id } = &mut *self;
+                lock.wakers.update(id, cx.waker());
                 Poll::Pending
             }
         }

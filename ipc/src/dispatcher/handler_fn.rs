@@ -6,7 +6,7 @@ use ::std::sync::Arc;
 use ::bytes::Bytes;
 use ::futures_lite::FutureExt;
 
-use crate::channel::{OutgoingSender, WeakOutgoingSender};
+use crate::channel::OutgoingSender;
 
 /// Handler function not expecting to respond.
 type NoResponseHandlerFn = Arc<dyn 'static + Fn(Bytes) -> Box<dyn Future<Output = ()>>>;
@@ -47,7 +47,7 @@ impl Debug for HandlerFn {
 
 /// A handler function bound to a message.
 #[derive(Debug, Clone)]
-pub struct BoundHandlerFn {
+pub(crate) struct BoundHandlerFn {
     /// Key of the handler.
     key: Bytes,
     /// Message.
@@ -57,44 +57,25 @@ pub struct BoundHandlerFn {
 }
 
 impl BoundHandlerFn {
-    /// Get a future handling the bound message.
-    pub fn handle(self, sender: &OutgoingSender) -> HandleMessageFuture {
+    /// Get a future handling the bound message
+    pub(crate) fn handle(self, sender: OutgoingSender) -> HandleMessageFuture {
         let Self {
-            handler_fn,
-            message,
             key,
+            message,
+            handler_fn,
         } = self;
         HandleMessageFuture::new(
             key,
             match handler_fn {
                 HandlerFn::NoResponse(handler) => handler(message),
-                HandlerFn::WithResponse(handler) => {
-                    let sender = sender.clone();
-                    handler(message, sender)
-                }
+                HandlerFn::WithResponse(handler) => handler(message, sender),
             },
         )
     }
 
-    /// Get a future handling the bound message, attempting to upgrade
-    /// the sender if needed.
-    pub fn handle_weak_sender(self, sender: &WeakOutgoingSender) -> Option<HandleMessageFuture> {
-        let Self {
-            key,
-            message,
-            handler_fn,
-        } = self;
-        Some(HandleMessageFuture::new(
-            key,
-            match handler_fn {
-                HandlerFn::NoResponse(handler) => handler(message),
-                HandlerFn::WithResponse(handler) => handler(message, sender.clone().upgrade()?),
-            },
-        ))
-    }
-
     /// Get a future handling the bound message, returning [None] if a sender is required.
-    pub fn handle_no_sender(self) -> Option<HandleMessageFuture> {
+    #[expect(dead_code)]
+    pub(crate) fn handle_no_sender(self) -> Option<HandleMessageFuture> {
         let Self {
             key,
             message,
@@ -111,7 +92,7 @@ impl BoundHandlerFn {
 }
 
 /// Future handling a message.
-pub struct HandleMessageFuture {
+pub(crate) struct HandleMessageFuture {
     /// Key of handler.
     key: Bytes,
     /// Wrapped future.

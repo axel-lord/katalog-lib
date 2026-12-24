@@ -1,9 +1,22 @@
 //! Ipc library.
 
-pub mod channel;
-pub mod dispatcher;
-pub mod listener;
-pub mod util;
+mod channel;
+mod dispatcher;
+mod sender;
+mod util;
 
-#[doc(inline)]
-pub use util::{KeySize, MessageSize};
+pub mod error {
+    //! Error types returned by functions in crate.
+
+    pub use crate::{
+        dispatcher::{ConnectError, DispatchError, ListenError, MissingHandlerError},
+        sender::SendError,
+        util::{KeyExtractionError, KeySizeError},
+    };
+}
+
+pub use crate::{
+    dispatcher::{Dispatcher, register},
+    sender::{Message, Sender},
+    util::{KeySize, MessageSize},
+};

@@ -165,11 +165,12 @@ pub struct AquireRead<'l, T> {
 impl<'l, T> Future for AquireRead<'l, T> {
     type Output = ReadGuard<'l, T>;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if let Some(guard) = self.lock.try_read() {
             Poll::Ready(guard)
         } else {
-            self.lock.waker_set().update(&self.id, cx.waker());
+            let Self { lock, id } = &mut *self;
+            lock.waker_set().update(id, cx.waker());
             Poll::Pending
         }
     }
@@ -192,11 +193,12 @@ pub struct AquireWrite<'l, T> {
 
 impl<'l, T> Future for AquireWrite<'l, T> {
     type Output = WriteGuard<'l, T>;
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         if let Some(guard) = self.lock.try_write() {
             Poll::Ready(guard)
         } else {
-            self.lock.waker_set().update(&self.id, cx.waker());
+            let Self { lock, id } = &mut *self;
+            lock.waker_set().update(id, cx.waker());
             Poll::Pending
         }
     }

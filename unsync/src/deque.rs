@@ -116,11 +116,11 @@ pub struct PopFront<'q, T> {
 impl<'q, T> Future for PopFront<'q, T> {
     type Output = T;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match self.queue.try_pop_front() {
             Some(value) => Poll::Ready(value),
             None => {
-                self.queue.wakers.update(&self.id, cx.waker());
+                self.queue.wakers.update(&mut self.id, cx.waker());
                 Poll::Pending
             }
         }
@@ -145,11 +145,11 @@ pub struct PopBack<'q, T> {
 impl<'q, T> Future for PopBack<'q, T> {
     type Output = T;
 
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         match self.queue.try_pop_back() {
             Some(value) => Poll::Ready(value),
             None => {
-                self.queue.wakers.update(&self.id, cx.waker());
+                self.queue.wakers.update(&mut self.id, cx.waker());
                 Poll::Pending
             }
         }
