@@ -720,4 +720,47 @@ mod tests {
 
         assert_eq!((recv_1.get(), recv_2.get()), (true, true));
     }
+
+    #[test]
+    fn create_connect_and_disconnect() {
+        init_log();
+
+        let dir = Tempdir::new();
+        let path = dir.join("listener.sock");
+
+        let (rx, tx) = SharedDeque::pair();
+        let dispatcher = Dispatcher::builder()
+            .handler(|r| {
+                r.static_key(b"-")
+                    .deserialize_message()
+                    .handler(async move |message: String| {
+                        tx.push_back(message);
+                    })
+            })
+            .finish();
+
+        let ex = LocalExecutor::new();
+        let (listen_at, _) = dispatcher.listen_at(&path);
+        let (conn, tx) = Dispatcher::default().connect_to(&path);
+
+        let listen_at = ex.spawn(listen_at);
+        let conn = ex.spawn(conn);
+
+        block_on(ex.run(async {
+            let key = b"-";
+            let body = &String::from("Hello");
+            let result = tx.send_serialized(Message { key, body });
+            assert_matches!(result, Ok(..));
+            assert_eq!(rx.pop_front().await.as_str(), body.as_str());
+
+            drop(listen_at);
+
+            let result = conn.timeout(Duration::from_millis(500)).await;
+            let Timeout::Value(Err(err)) = result else {
+                panic!("conn timed out when it should have closed");
+            };
+
+            assert_matches!(err, ConnectError::NotFound(..));
+        }))
+    }
 }
