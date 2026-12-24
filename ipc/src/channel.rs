@@ -20,7 +20,7 @@ use crate::util::MessageSize;
 /// Reason reading/writing from/to a stream stopped, not
 /// including errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Stop {
+pub(crate) enum Stop {
     /// The stream reading/writing stopped due to a break condition.
     /// Likely missing channel receivers/transmitters.
     Break,
@@ -337,7 +337,7 @@ async fn send_outgoing(
 
 /// Sender used to send outgoing messages.
 #[derive(Debug, Clone)]
-pub struct Handle {
+pub(crate) struct Handle {
     /// Message sender.
     tx: SharedDeque<Outgoing>,
     /// Message receiver.
@@ -350,11 +350,6 @@ impl Handle {
         let Self { tx, rx } = self;
         drop(rx);
         tx.push_back(Outgoing::Kill);
-    }
-
-    /// Send a message through the outgoing sender of the channel.
-    pub fn send(&self, message: Bytes) {
-        self.send_raw(Outgoing::Message(message));
     }
 
     /// Send a raw message through the outgoing sender.
@@ -433,7 +428,7 @@ impl IncomingReceiver {
 
 /// Result of joining ipc channel.
 #[derive(Debug)]
-pub struct ChannelResult {
+pub(crate) struct ChannelResult {
     /// Result for reader end.
     pub read_incoming: Result<Stop, io::Error>,
     /// Result for writer end.

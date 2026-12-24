@@ -47,7 +47,7 @@ impl Debug for HandlerFn {
 
 /// A handler function bound to a message.
 #[derive(Debug, Clone)]
-pub struct BoundHandlerFn {
+pub(crate) struct BoundHandlerFn {
     /// Key of the handler.
     key: Bytes,
     /// Message.
@@ -58,7 +58,7 @@ pub struct BoundHandlerFn {
 
 impl BoundHandlerFn {
     /// Get a future handling the bound message
-    pub fn handle(self, sender: OutgoingSender) -> HandleMessageFuture {
+    pub(crate) fn handle(self, sender: OutgoingSender) -> HandleMessageFuture {
         let Self {
             key,
             message,
@@ -74,7 +74,8 @@ impl BoundHandlerFn {
     }
 
     /// Get a future handling the bound message, returning [None] if a sender is required.
-    pub fn handle_no_sender(self) -> Option<HandleMessageFuture> {
+    #[expect(dead_code)]
+    pub(crate) fn handle_no_sender(self) -> Option<HandleMessageFuture> {
         let Self {
             key,
             message,
@@ -91,7 +92,7 @@ impl BoundHandlerFn {
 }
 
 /// Future handling a message.
-pub struct HandleMessageFuture {
+pub(crate) struct HandleMessageFuture {
     /// Key of handler.
     key: Bytes,
     /// Wrapped future.

@@ -1,25 +1,36 @@
 //! Dispatch incoming messages to handlers.
 
-use ::core::fmt::Debug;
-use ::std::rc::Rc;
+use ::core::{cell::RefCell, fmt::Debug, mem::DropGuard, pin::pin, time::Duration};
+use ::std::{
+    collections::btree_map::BTreeMap,
+    fs::{self, File},
+    io,
+    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    path::Path,
+    rc::Rc,
+};
 
+use ::async_executor::LocalExecutor;
+use ::async_io::Timer;
+use ::async_net::unix::{UnixListener, UnixStream};
 use ::bytes::Bytes;
-use ::katalog_lib_unsync::RwLock;
+use ::katalog_lib_timeout::{Timeout, TimeoutExt};
+use ::katalog_lib_unsync::{RwLock, SharedDeque};
 use ::rustc_hash::FxHashMap;
+use ::uuid::Uuid;
 
 use crate::{
-    dispatcher::{handler_fn::HandlerFn, register::InitialRegister},
+    Sender,
+    channel::{self, ChannelResult, Outgoing, OutgoingSender},
+    dispatcher::{
+        handler_fn::{BoundHandlerFn, HandlerFn},
+        register::InitialRegister,
+    },
     util::{KeyExtractionError, extract_key_message},
 };
 
 mod handler_fn;
 pub mod register;
-
-pub use crate::{
-    connection::ConnectError,
-    dispatcher::handler_fn::{BoundHandlerFn, HandleMessageFuture},
-    listener::ListenError,
-};
 
 /// Error returned when a message cannot be dispatched due to a handler for it's key not being
 /// registered.
@@ -38,6 +49,49 @@ impl Debug for MissingHandlerError {
             .field("key", &self.key)
             .finish_non_exhaustive()
     }
+}
+
+/// Error returned when failing to connect.
+#[derive(Debug, ::thiserror::Error)]
+pub enum ConnectError {
+    /// The socket could not be found.
+    #[error("could not find the listener socker\n{0}")]
+    NotFound(io::Error),
+    /// A hardlink could not be created to the listener file.
+    #[error("could not link listener file\n{0}")]
+    Link(io::Error),
+    /// Socket file link could not be removed.
+    #[error("could not remove socket file link\n{0}")]
+    Unlink(io::Error),
+    /// Could not connect to socket.
+    #[error("coud not connect to socket\n{0}")]
+    Connect(io::Error),
+    /// Socket file could not be opened.
+    #[error("could not open socket as file\n{0}")]
+    OpenFile(io::Error),
+}
+
+/// Error returned when listening stops.
+#[derive(Debug, ::thiserror::Error)]
+pub enum ListenError {
+    /// Listener has no links on filesyste.
+    #[error("listener was unlinked")]
+    Unlinked,
+    /// Metadata for file could not be read.
+    #[error("could not read listener file metadata\n{0}")]
+    Metadata(io::Error),
+    /// Accept failed.
+    #[error("could not accept new connection\n{0}")]
+    Accept(io::Error),
+    /// Listener could not be bound.
+    #[error("could not bind unix listener\n{0}")]
+    Bind(io::Error),
+    /// Listener file could not be opened.
+    #[error("could not open listener as file\n{0}")]
+    OpenFile(io::Error),
+    /// Listener file/path could not be moved.
+    #[error("could rename listener file\n{0}")]
+    Rename(io::Error),
 }
 
 /// Error returned when dispatch fails.
@@ -107,10 +161,277 @@ impl Dispatcher {
     /// # Errors
     /// If the key of the message can't be extracted.
     /// Or if no dispatcher exists for the key of the message.
-    pub async fn dispatch(&self, message: Bytes) -> Result<BoundHandlerFn, DispatchError> {
+    pub(crate) async fn dispatch(&self, message: Bytes) -> Result<BoundHandlerFn, DispatchError> {
         let (key, message) = extract_key_message(message)?;
         let (handler, message) = self.get_handler(key.clone(), message).await?;
         Ok(handler.bind(key, message))
+    }
+
+    /// Connect a channel for the given stream.
+    ///
+    /// Returns a pair of a future driving the channel and a handle to
+    /// the message queues in use by the channel, when the handle is dropped
+    /// the channel starts exiting after which the connection is closed.
+    fn connect(self, stream: UnixStream) -> (impl Future<Output = ()>, crate::channel::Handle) {
+        let (channel, handle, tx, rx) = channel::unbounded(stream);
+        let dispatcher = self;
+
+        (
+            async move {
+                let ex = LocalExecutor::new();
+                let task = ex.spawn(async move {
+                    let ChannelResult {
+                        read_incoming,
+                        write_outgoing,
+                    } = channel.await;
+                    if let Err(err) = read_incoming {
+                        ::log::error!("channel reader closed with error\n{err}");
+                    }
+                    if let Err(err) = write_outgoing {
+                        ::log::error!("channel writer closed with error\n{err}");
+                    }
+                });
+
+                ex.run(async {
+                    loop {
+                        let Some(message) = rx.recv().await else {
+                            tx.kill_channel();
+                            break;
+                        };
+
+                        match dispatcher.dispatch(message).await {
+                            Ok(handler) => ex.spawn(handler.handle(tx.clone())).detach(),
+                            Err(err) => {
+                                ::log::error!("failed to dispatch handler for message\n{err}")
+                            }
+                        }
+                    }
+                })
+                .await;
+                task.await;
+            },
+            handle,
+        )
+    }
+
+    /// Connect a channel to a listener at the given path, and drive it.
+    ///
+    /// Every time the connection is lost three attempts will be made to connect
+    /// before returning an error.
+    ///
+    /// # Errors
+    /// If the connection cannot be established.
+    pub fn connect_to(
+        self,
+        path: &Path,
+    ) -> (impl Future<Output = Result<!, ConnectError>>, Sender) {
+        async fn get_stream_file(path: &Path) -> Result<(UnixStream, File), ConnectError> {
+            let stream = UnixStream::connect(path)
+                .await
+                .map_err(ConnectError::Connect)?;
+            let file = File::options()
+                .custom_flags(::libc::O_PATH)
+                .read(true)
+                .open(path)
+                .map_err(ConnectError::OpenFile)?;
+            Ok((stream, file))
+        }
+
+        async fn establish(path: &Path) -> Result<(UnixStream, File), ConnectError> {
+            let socket_name = Uuid::new_v4().simple().to_string();
+            let socket_path = path.with_file_name(&socket_name);
+            fs::hard_link(path, socket_path.as_path()).map_err(|err| {
+                if matches!(err.kind(), io::ErrorKind::NotFound) {
+                    ConnectError::NotFound(err)
+                } else {
+                    ConnectError::Link(err)
+                }
+            })?;
+            let stream_file = get_stream_file(&socket_path).await;
+            if let Err(err) = fs::remove_file(&socket_path).map_err(ConnectError::Unlink) {
+                ::log::warn!("could not remove {socket_path:?}\n{err}");
+            }
+            stream_file
+        }
+
+        let (tx, rx) = OutgoingSender::new();
+
+        let future = async move {
+            loop {
+                let dispatcher = self.clone();
+
+                let mut counter = 0;
+                let (stream, file) = loop {
+                    counter += 1;
+                    match establish(path).await {
+                        Ok(conn) => break conn,
+                        Err(err) => {
+                            if counter >= 3 {
+                                return Err(err);
+                            }
+                        }
+                    }
+                    Timer::after(Duration::from_millis(30 * counter)).await;
+                };
+
+                let ex = LocalExecutor::new();
+                let (future, handle) = dispatcher.connect(stream);
+                let tx = handle.sender();
+                let rx = rx.clone();
+
+                ex.spawn(async move {
+                    loop {
+                        let message = rx.pop_front().await;
+                        if tx.send_raw(message).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+
+                let mut future = pin!(future);
+                ex.run(async move {
+                    loop {
+                        match future.timeout_mut(Duration::from_mins(500)).await {
+                            Timeout::Timeout => {
+                                let meta = match file.metadata() {
+                                    Ok(meta) => meta,
+                                    Err(err) => {
+                                        ::log::warn!("could not aquire file metadata\n{err}");
+                                        break;
+                                    }
+                                };
+                                if meta.nlink() < 1 {
+                                    break;
+                                }
+                            }
+                            Timeout::Value(..) => break,
+                        }
+                    }
+                })
+                .await;
+                handle.kill();
+            }
+        };
+
+        let tx = Sender::new(tx);
+
+        (future, tx)
+    }
+
+    /// Internal listen function.
+    async fn listen(
+        self,
+        listener: UnixListener,
+        rx: SharedDeque<Outgoing>,
+        file: Option<File>,
+    ) -> Result<!, ListenError> {
+        let dispatcher = self;
+        let mut counter = 0;
+        let tasks = Rc::new(RefCell::new(BTreeMap::new()));
+        let ex = LocalExecutor::new();
+
+        {
+            let tasks = Rc::clone(&tasks);
+            ex.spawn(async move {
+                loop {
+                    let message = rx.pop_front().await;
+                    for (_, handle) in tasks.borrow().values() {
+                        let Some(handle): &Option<channel::Handle> = handle else {
+                            continue;
+                        };
+                        handle.send_raw(message.clone());
+                    }
+                }
+            })
+            .detach();
+        }
+
+        let err = loop {
+            counter += 1;
+            let mut conn = pin!(listener.accept());
+            let conn = loop {
+                match conn.timeout_mut(Duration::from_millis(500)).await {
+                    Timeout::Timeout => {
+                        if let Some(file) = &file {
+                            match file.metadata() {
+                                Ok(meta) => {
+                                    if meta.nlink() < 1 {
+                                        break Err(ListenError::Unlinked);
+                                    }
+                                }
+                                Err(err) => {
+                                    ::log::warn!("could not aquire file metadata\n{err}");
+                                    break Err(ListenError::Metadata(err));
+                                }
+                            }
+                        }
+                    }
+                    Timeout::Value(conn) => break conn.map_err(ListenError::Accept),
+                }
+            };
+
+            let (stream, _addr) = match conn {
+                Ok(conn) => conn,
+                Err(err) => break err,
+            };
+
+            let (future, handle) = dispatcher.clone().connect(stream);
+            let task = {
+                let tasks = Rc::clone(&tasks);
+                ex.spawn(async move {
+                    future.await;
+                    tasks.borrow_mut().remove(&counter);
+                })
+            };
+
+            tasks.borrow_mut().insert(counter, (task, Some(handle)));
+        };
+
+        loop {
+            let Some((_, (task, handle))) = tasks.borrow_mut().pop_last() else {
+                break;
+            };
+            if let Some(handle) = handle {
+                handle.kill();
+            }
+            if let Timeout::Timeout = task.timeout(Duration::from_secs(5)).await {
+                ::log::error!("task await timed out after closing channel");
+            };
+        }
+
+        Err(err)
+    }
+
+    /// Listen for connections and attach dispatcher at given path.
+    ///
+    /// `rx` is a receiver for messages which will be broadcast to all active channels.
+    ///
+    /// # Errors
+    /// If the listener cannot be created.
+    /// Or if connections can no longer be accepted.
+    pub fn listen_at(self, path: &Path) -> (impl Future<Output = Result<!, ListenError>>, Sender) {
+        let (tx, rx) = OutgoingSender::new();
+        let future = async move {
+            let socket_name = Uuid::new_v4().simple().to_string();
+            let socket_path = DropGuard::new(path.with_file_name(&socket_name), |path| {
+                if let Err(err) = fs::remove_file(&path)
+                    && !matches!(err.kind(), io::ErrorKind::NotFound)
+                {
+                    ::log::warn!("could not remove {path:?}\n{err}");
+                };
+            });
+            let listener = UnixListener::bind(socket_path.as_path()).map_err(ListenError::Bind)?;
+            let file = File::options()
+                .custom_flags(::libc::O_PATH)
+                .read(true) // Not used but required by api.
+                .open(socket_path.as_path())
+                .map_err(ListenError::OpenFile)?;
+            fs::rename(socket_path.as_path(), path).map_err(ListenError::Rename)?;
+            self.listen(listener, rx, Some(file)).await
+        };
+        let tx = Sender::new(tx);
+        (future, tx)
     }
 }
 
@@ -128,5 +449,74 @@ impl Debug for Dispatcher {
                 }),
             )
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ::core::assert_matches;
+
+    use ::async_io::block_on;
+    use ::katalog_lib_test_help::Tempdir;
+
+    use super::*;
+
+    #[test]
+    fn connect_to_nothing() {
+        let dir = Tempdir::new();
+        block_on(async {
+            let dispatcher = Dispatcher::default();
+            let path = dir.join("ipc.sock");
+
+            let (conn, _) = dispatcher.connect_to(&path);
+
+            match conn.timeout(Duration::from_millis(200)).await {
+                Timeout::Timeout => panic!("connect_to timed out, should fail"),
+                Timeout::Value(Err(err)) => {
+                    let ConnectError::NotFound(err) = err else {
+                        panic!("error should be ConnectError::NotFound, is {err:?}");
+                    };
+
+                    assert_matches!(err.kind(), ::std::io::ErrorKind::NotFound);
+                }
+            };
+        })
+    }
+
+    #[test]
+    fn create_listener_at() {
+        let dir = Tempdir::new();
+        let path = dir.join("listener.sock");
+        let dispatcher = Dispatcher::default();
+
+        let ex = LocalExecutor::new();
+        let (listen_at, _) = dispatcher.listen_at(&path);
+        let task = ex.spawn(listen_at);
+        block_on(ex.run(async {
+            match task.timeout(Duration::from_millis(700)).await {
+                Timeout::Timeout => {}
+                Timeout::Value(Err(err)) => panic!("{err}"),
+            }
+        }))
+    }
+
+    #[test]
+    fn remove_listener() {
+        let dir = Tempdir::new();
+        let path = dir.join("listener.sock");
+        let dispatcher = Dispatcher::default();
+
+        let ex = LocalExecutor::new();
+        let (listen_at, _) = dispatcher.listen_at(&path);
+        let task = ex.spawn(listen_at);
+        block_on(ex.run(async {
+            Timer::after(Duration::from_millis(100)).await;
+            ::std::fs::remove_file(&path).unwrap();
+
+            match task.timeout(Duration::from_millis(510)).await {
+                Timeout::Timeout => panic!("Task timed out before closing"),
+                Timeout::Value(Err(err)) => assert_matches!(err, ListenError::Unlinked),
+            }
+        }))
     }
 }
