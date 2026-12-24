@@ -222,7 +222,7 @@ impl Dispatcher {
     /// # Errors
     /// If the connection cannot be established.
     pub fn connect_to(
-        self,
+        &self,
         path: &Path,
     ) -> (impl Future<Output = Result<!, ConnectError>>, Sender) {
         async fn get_stream_file(path: &Path) -> Result<(UnixStream, File), ConnectError> {
@@ -255,10 +255,11 @@ impl Dispatcher {
         }
 
         let (tx, rx) = OutgoingSender::new();
+        let dispatcher = Dispatcher::clone(self);
 
         let future = async move {
             loop {
-                let dispatcher = self.clone();
+                let dispatcher = Dispatcher::clone(&dispatcher);
 
                 let mut counter = 0;
                 let (stream, file) = loop {
@@ -410,8 +411,9 @@ impl Dispatcher {
     /// # Errors
     /// If the listener cannot be created.
     /// Or if connections can no longer be accepted.
-    pub fn listen_at(self, path: &Path) -> (impl Future<Output = Result<!, ListenError>>, Sender) {
+    pub fn listen_at(&self, path: &Path) -> (impl Future<Output = Result<!, ListenError>>, Sender) {
         let (tx, rx) = OutgoingSender::new();
+        let dispatcher = Dispatcher::clone(self);
         let future = async move {
             let socket_name = Uuid::new_v4().simple().to_string();
             let socket_path = DropGuard::new(path.with_file_name(&socket_name), |path| {
@@ -428,7 +430,7 @@ impl Dispatcher {
                 .open(socket_path.as_path())
                 .map_err(ListenError::OpenFile)?;
             fs::rename(socket_path.as_path(), path).map_err(ListenError::Rename)?;
-            self.listen(listener, rx, Some(file)).await
+            dispatcher.listen(listener, rx, Some(file)).await
         };
         let tx = Sender::new(tx);
         (future, tx)
@@ -495,7 +497,7 @@ mod tests {
         block_on(ex.run(async {
             match task.timeout(Duration::from_millis(700)).await {
                 Timeout::Timeout => {}
-                Timeout::Value(Err(err)) => panic!("{err}"),
+                Timeout::Value(Err(err)) => panic!("listener did not time out, {err}"),
             }
         }))
     }
@@ -516,6 +518,38 @@ mod tests {
             match task.timeout(Duration::from_millis(510)).await {
                 Timeout::Timeout => panic!("Task timed out before closing"),
                 Timeout::Value(Err(err)) => assert_matches!(err, ListenError::Unlinked),
+            }
+        }))
+    }
+
+    #[test]
+    fn create_and_connect() {
+        let dir = Tempdir::new();
+        let path = dir.join("listener.sock");
+        let dispatcher = Dispatcher::default();
+        let ex = LocalExecutor::new();
+        let (listen_at, _) = dispatcher.listen_at(&path);
+        let (conn, _) = dispatcher.connect_to(&path);
+
+        let listen_at = ex.spawn(listen_at.timeout(Duration::from_millis(700)));
+        let conn = ex.spawn(conn.timeout(Duration::from_millis(700)));
+
+        block_on(ex.run(async {
+            let listen_at = listen_at.await;
+            let conn = conn.await;
+            match (listen_at, conn) {
+                (Timeout::Timeout, Timeout::Timeout) => {}
+                (Timeout::Value(Err(listen_at)), Timeout::Value(Err(conn))) => panic!(
+                    "neither listener nor connection timed out
+                    listener, {listen_at}
+                    connection, {conn}"
+                ),
+                (Timeout::Value(Err(err)), Timeout::Timeout) => {
+                    panic!("listener did not time out, {err}")
+                }
+                (Timeout::Timeout, Timeout::Value(Err(err))) => {
+                    panic!("connection did not time out, {err}")
+                }
             }
         }))
     }

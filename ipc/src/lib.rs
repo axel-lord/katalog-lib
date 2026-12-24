@@ -10,6 +10,7 @@ pub mod error {
 
     pub use crate::{
         dispatcher::{ConnectError, DispatchError, ListenError, MissingHandlerError},
+        sender::SendError,
         util::{KeyExtractionError, KeySizeError},
     };
 }
