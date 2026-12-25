@@ -10,17 +10,19 @@ use ::std::{
     rc::Rc,
 };
 
-use ::async_executor::LocalExecutor;
+use ::async_executor::{LocalExecutor, Task};
 use ::async_io::Timer;
 use ::async_net::unix::{UnixListener, UnixStream};
 use ::bytes::Bytes;
+use ::futures_lite::FutureExt;
 use ::katalog_lib_timeout::{Timeout, TimeoutExt};
 use ::katalog_lib_unsync::{RwLock, SharedDeque};
+use ::log::trace;
 use ::uuid::Uuid;
 
 use crate::{
     Config, Sender,
-    channel::{self, Channel, Outgoing, OutgoingSender, new_channel},
+    channel::{Channel, Outgoing, OutgoingSender, new_channel},
     dispatcher::{
         handler_fn::{BoundHandlerFn, HandlerFn},
         register::InitialRegister,
@@ -54,17 +56,17 @@ impl Debug for MissingHandlerError {
 #[derive(Debug, ::thiserror::Error)]
 pub enum ConnectError {
     /// The socket could not be found.
-    #[error("could not find the listener socker\n{0}")]
+    #[error("could not find the listener socket\n{0}")]
     NotFound(io::Error),
+    /// Could not connect to socket.
+    #[error("coud not connect to socket\n{0}")]
+    Connect(io::Error),
     /// A hardlink could not be created to the listener file.
     #[error("could not link listener file\n{0}")]
     Link(io::Error),
     /// Socket file link could not be removed.
     #[error("could not remove socket file link\n{0}")]
     Unlink(io::Error),
-    /// Could not connect to socket.
-    #[error("coud not connect to socket\n{0}")]
-    Connect(io::Error),
     /// Socket file could not be opened.
     #[error("could not open socket as file\n{0}")]
     OpenFile(io::Error),
@@ -266,7 +268,7 @@ impl Dispatcher {
     /// Returns a pair of a future driving the channel and a handle to
     /// the message queues in use by the channel, when the handle is dropped
     /// the channel starts exiting after which the connection is closed.
-    fn connect(self, stream: UnixStream) -> (impl Future<Output = ()>, crate::channel::Handle) {
+    fn connect(self, stream: UnixStream) -> (impl Future<Output = ()>, OutgoingSender) {
         let Channel {
             read_incoming,
             write_outgoing,
@@ -275,6 +277,8 @@ impl Dispatcher {
 
         let tx = handle.outgoing();
         let rx = handle.incoming();
+        let sender = tx.clone();
+        let (handle_r, handle_w) = (handle.clone(), handle);
         let dispatcher = self;
 
         (
@@ -284,17 +288,19 @@ impl Dispatcher {
                     if let Err(err) = read_incoming.await {
                         ::log::error!("channel reader closed with error\n{err}");
                     }
+                    drop(handle_r);
                 });
                 let write_outgoing = ex.spawn(async move {
                     if let Err(err) = write_outgoing.await {
                         ::log::error!("channel writer closed with error\n{err}");
                     }
+                    drop(handle_w)
                 });
 
                 ex.run(async {
                     loop {
                         let Some(message) = rx.recv().await else {
-                            println!("-- messages no longer received");
+                            trace!("messages no longer received");
                             tx.kill_channel();
                             break;
                         };
@@ -311,7 +317,7 @@ impl Dispatcher {
                 })
                 .await;
             },
-            handle,
+            sender,
         )
     }
 
@@ -365,7 +371,7 @@ impl Dispatcher {
                 let mut counter = 0;
                 let (stream, file) = loop {
                     counter += 1;
-                    println!("- conn attempt {counter}");
+                    trace!("conn attempt {counter}");
                     match establish(path).await {
                         Ok(conn) => break conn,
                         Err(err) => {
@@ -379,8 +385,27 @@ impl Dispatcher {
 
                 let ex = LocalExecutor::new();
                 let (future, handle) = dispatcher.connect(stream);
-                let tx = handle.outgoing();
+                let tx = handle.clone();
                 let rx = rx.clone();
+
+                let check_nlinks = async move {
+                    trace!("file checking started");
+                    loop {
+                        Timer::after(Duration::from_millis(200)).await;
+                        let meta = match file.metadata() {
+                            Ok(meta) => meta,
+                            Err(err) => {
+                                ::log::warn!("could not aquire file metadata\n{err}");
+                                break;
+                            }
+                        };
+                        trace!("nlink: {}", meta.nlink());
+                        if meta.nlink() < 1 {
+                            break;
+                        }
+                    }
+                    trace!("file checking stopped");
+                };
 
                 ex.spawn(async move {
                     loop {
@@ -392,28 +417,7 @@ impl Dispatcher {
                 })
                 .detach();
 
-                ex.spawn(async move {
-                    println!("-- file checking started");
-                    loop {
-                        Timer::after(Duration::from_millis(200)).await;
-                        let meta = match file.metadata() {
-                            Ok(meta) => meta,
-                            Err(err) => {
-                                ::log::warn!("could not aquire file metadata\n{err}");
-                                break;
-                            }
-                        };
-                        println!("- nlink: {}", meta.nlink());
-                        if meta.nlink() < 1 {
-                            break;
-                        }
-                    }
-                    println!("-- file checking stopped");
-                    handle.kill();
-                })
-                .detach();
-
-                ex.run(future).await
+                ex.run(future.or(check_nlinks)).await
             }
         };
 
@@ -429,10 +433,13 @@ impl Dispatcher {
         rx: SharedDeque<Outgoing>,
         file: Option<File>,
     ) -> Result<!, ListenError> {
-        let _d = DropGuard::new((), |_| println!("-- listener dropped"));
+        let _d = DropGuard::new((), |_| trace!("listener dropped"));
         let dispatcher = self;
-        let mut counter = 0;
-        let tasks = Rc::new(RefCell::new(BTreeMap::new()));
+        let mut counter = 0u64;
+        let tasks = Rc::new(RefCell::new(BTreeMap::<
+            u64,
+            (Task<()>, Option<OutgoingSender>),
+        >::new()));
         let ex = LocalExecutor::new();
 
         let receive = {
@@ -441,10 +448,10 @@ impl Dispatcher {
                 loop {
                     let message = rx.pop_front().await;
                     for (_, handle) in tasks.borrow().values() {
-                        let Some(handle): &Option<channel::Handle> = handle else {
+                        let Some(handle) = handle else {
                             continue;
                         };
-                        handle.send_raw(message.clone());
+                        _ = handle.send_raw(message.clone());
                     }
                 }
             })
@@ -501,7 +508,7 @@ impl Dispatcher {
                 break;
             };
             if let Some(handle) = handle {
-                handle.kill();
+                handle.kill_channel();
             }
             if let Timeout::Timeout = task.timeout(Duration::from_secs(5)).await {
                 ::log::error!("task await timed out after closing channel");
@@ -779,7 +786,7 @@ mod tests {
             assert_matches!(result, Ok(..));
             assert_eq!(rx.pop_front().await.as_str(), body.as_str());
 
-            println!("-- dropping listener");
+            trace!("dropping listener");
             drop(listen_at);
 
             Timer::after(Duration::from_millis(600)).await;
@@ -789,7 +796,7 @@ mod tests {
                 panic!("conn timed out when it should have closed");
             };
 
-            assert_matches!(err, ConnectError::NotFound(..));
+            assert_matches!(err, ConnectError::Connect(..));
         }))
     }
 

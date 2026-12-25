@@ -46,7 +46,7 @@ impl Drop for Tempdir {
 /// Initialize a logger.
 pub fn init_log() {
     _ = ::env_logger::builder()
-        .filter_level(::log::LevelFilter::Info)
+        .filter_level(::log::LevelFilter::Trace)
         .is_test(true)
         .try_init();
 }
