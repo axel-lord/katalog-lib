@@ -16,6 +16,7 @@ katalog-lib-timeout = { workspace = true }
 katalog-lib-unsync = { workspace = true }
 libc = "0.2.192"
 log = { workspace = true }
+pin-project = "1.2.0"
 rmp-serde = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
