@@ -1,6 +1,7 @@
 //! Ipc library.
 
 mod channel;
+mod config;
 mod dispatcher;
 mod sender;
 mod util;
@@ -16,6 +17,7 @@ pub mod error {
 }
 
 pub use crate::{
+    config::Config,
     dispatcher::{Dispatcher, DispatcherBuilder, register},
     sender::{Message, Sender},
     util::{KeySize, MessageSize},

@@ -19,7 +19,7 @@ use ::katalog_lib_unsync::{RwLock, SharedDeque};
 use ::uuid::Uuid;
 
 use crate::{
-    Sender,
+    Config, Sender,
     channel::{self, ChannelResult, Outgoing, OutgoingSender},
     dispatcher::{
         handler_fn::{BoundHandlerFn, HandlerFn},
@@ -112,6 +112,8 @@ pub struct DispatcherBuilder {
     handlers: HashMap<Bytes, HandlerFn>,
     /// Fallback handler, if any.
     fallback: Option<HandlerFn>,
+    /// Ipc config.
+    config: Rc<Config>,
 }
 
 impl DispatcherBuilder {
@@ -135,9 +137,16 @@ impl DispatcherBuilder {
         self
     }
 
+    /// Set config in use by dispatcher.
+    pub fn config(mut self, config: impl Into<Rc<Config>>) -> Self {
+        self.config.clone_from(&config.into());
+        self
+    }
+
     /// Finish building dispatcher.
     pub fn finish(self) -> Dispatcher {
         Dispatcher {
+            config: Rc::clone(&self.config),
             inner: Rc::new(RwLock::new(self)),
         }
     }
@@ -153,6 +162,8 @@ impl DispatcherBuilder {
 pub struct Dispatcher {
     /// inner state.
     inner: Rc<RwLock<DispatcherBuilder>>,
+    /// Config, same as the one in the builder, used to avoid locking.
+    config: Rc<Config>,
 }
 
 impl Dispatcher {
@@ -161,7 +172,13 @@ impl Dispatcher {
         DispatcherBuilder {
             handlers: HashMap::new(),
             fallback: None,
+            config: Rc::new(Config::new()),
         }
+    }
+
+    /// Get dispatcher config.
+    pub(crate) fn config(&self) -> Rc<Config> {
+        Rc::clone(&self.config)
     }
 
     /// Register a handler.
@@ -250,7 +267,7 @@ impl Dispatcher {
     /// the message queues in use by the channel, when the handle is dropped
     /// the channel starts exiting after which the connection is closed.
     fn connect(self, stream: UnixStream) -> (impl Future<Output = ()>, crate::channel::Handle) {
-        let (channel, handle, tx, rx) = channel::unbounded(stream);
+        let (channel, handle, tx, rx) = channel::unbounded(stream, self.config());
         let dispatcher = self;
 
         (
@@ -761,6 +778,137 @@ mod tests {
             };
 
             assert_matches!(err, ConnectError::NotFound(..));
+        }))
+    }
+
+    #[test]
+    fn create_connect_and_disconnect_by_removal() {
+        init_log();
+
+        let dir = Tempdir::new();
+        let path = dir.join("listener.sock");
+
+        let (rx, tx) = SharedDeque::pair();
+        let dispatcher = Dispatcher::builder()
+            .handler(|r| {
+                r.static_key(b"-")
+                    .deserialize_message()
+                    .handler(async move |message: String| {
+                        tx.push_back(message);
+                    })
+            })
+            .finish();
+
+        let ex = LocalExecutor::new();
+        let (listen_at, _) = dispatcher.listen_at(&path);
+        let (conn, tx) = Dispatcher::default().connect_to(&path);
+
+        let listen_at = ex.spawn(listen_at);
+        let conn = ex.spawn(conn);
+
+        block_on(ex.run(async {
+            let key = b"-";
+            let body = &String::from("Hello");
+            let result = tx.send_serialized(Message { key, body });
+            assert_matches!(result, Ok(..));
+            assert_eq!(rx.pop_front().await.as_str(), body.as_str());
+
+            ::std::fs::remove_file(&path).unwrap();
+
+            let (conn, listen_at) = ::futures_lite::future::zip(
+                conn.timeout(Duration::from_millis(800)),
+                listen_at.timeout(Duration::from_millis(800)),
+            )
+            .await;
+
+            assert!(!::std::fs::exists(&path).unwrap());
+
+            let Timeout::Value(Err(listen_at)) = listen_at else {
+                panic!("listen_at timed out when it should have closed");
+            };
+
+            let Timeout::Value(Err(conn)) = conn else {
+                panic!("conn timed out when it should have closed");
+            };
+
+            assert_matches!(conn, ConnectError::NotFound(..));
+            assert_matches!(listen_at, ListenError::Unlinked);
+        }))
+    }
+
+    #[test]
+    fn create_reconnect() {
+        init_log();
+
+        let dir = Tempdir::new();
+        let path = dir.join("listener.sock");
+
+        let (rx, tx) = SharedDeque::pair();
+        let ex = LocalExecutor::new();
+        let (listen_at, _) = Dispatcher::builder()
+            .handler(|r| {
+                r.static_key(b"-")
+                    .deserialize_message()
+                    .handler(async move |message: String| {
+                        tx.push_back(message);
+                    })
+            })
+            .finish()
+            .listen_at(&path);
+        let (conn, sender) = Dispatcher::default().connect_to(&path);
+
+        let listen_at_initial = ex.spawn(listen_at);
+        let conn = ex.spawn(conn);
+
+        block_on(ex.run(async {
+            let key = b"-";
+            let body = &String::from("Hello");
+            let result = sender.send_serialized(Message { key, body });
+            assert_matches!(result, Ok(..));
+            assert_eq!(
+                rx.pop_front()
+                    .timeout(Duration::from_millis(50))
+                    .await
+                    .unwrap(),
+                body.as_str()
+            );
+
+            let (rx, tx) = SharedDeque::pair();
+            let (listen_at, _) = Dispatcher::builder()
+                .handler(|r| {
+                    r.static_key(b"-")
+                        .deserialize_message()
+                        .handler(async move |message: i32| {
+                            tx.push_back(message);
+                        })
+                })
+                .finish()
+                .listen_at(&path);
+            let listen_at = ex.spawn(listen_at);
+
+            let body = &(i32::MAX / 3);
+            let result = sender.send_serialized(Message { key, body });
+            assert_matches!(result, Ok(..));
+            assert_eq!(
+                rx.pop_front()
+                    .timeout(Duration::from_millis(50))
+                    .await
+                    .unwrap(),
+                i32::MAX / 3
+            );
+
+            let (conn, listen_at) = ::futures_lite::future::zip(
+                conn.timeout(Duration::from_millis(100)),
+                listen_at.timeout(Duration::from_millis(100)),
+            )
+            .await;
+
+            assert_matches!(conn, Timeout::Timeout);
+            assert_matches!(listen_at, Timeout::Timeout);
+            assert_matches!(
+                listen_at_initial.timeout(Duration::from_millis(50)).await,
+                Timeout::Value(Err(ListenError::Unlinked))
+            );
         }))
     }
 }
