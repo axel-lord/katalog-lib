@@ -876,15 +876,57 @@ mod tests {
     }
 
     #[test]
-    fn create_reconnect() {
+    fn replace_listener() {
         init_log();
 
         let dir = Tempdir::new();
         let path = dir.join("listener.sock");
 
-        let (rx, tx) = SharedDeque::pair();
         let ex = LocalExecutor::new();
-        let (listen_at, _) = Dispatcher::builder()
+        let (listen_at, _) = Dispatcher::default().listen_at(&path);
+
+        let mut listen_at = ex.spawn(listen_at);
+        block_on(ex.run(async {
+            assert_matches!(
+                listen_at.timeout_mut(Duration::from_millis(210)).await,
+                Timeout::Timeout
+            );
+
+            let (listen_at_new, _) = Dispatcher::default().listen_at(&path);
+
+            let mut listen_at_new = ex.spawn(listen_at_new);
+
+            assert_matches!(
+                listen_at_new.timeout_mut(Duration::from_millis(210)).await,
+                Timeout::Timeout
+            );
+
+            assert_matches!(
+                listen_at.timeout(Duration::from_millis(50)).await,
+                Timeout::Value(Err(ListenError::Unlinked))
+            );
+        }))
+    }
+
+    #[test]
+    fn reconnect() {
+        init_log();
+
+        let dir = Tempdir::new();
+        let path = dir.join("listener.sock");
+        let key = b"-";
+
+        let body = String::from("Hello");
+        let message = Message { key, body: &body };
+
+        let body_new = i32::MAX / 3;
+        let message_new = Message {
+            key,
+            body: &body_new,
+        };
+
+        let (rx, tx) = SharedDeque::pair();
+        let dispatcher = Dispatcher::builder()
             .handler(|r| {
                 r.static_key(b"-")
                     .deserialize_message()
@@ -892,63 +934,67 @@ mod tests {
                         tx.push_back(message);
                     })
             })
-            .finish()
-            .listen_at(&path);
+            .finish();
+
+        let (rx_new, tx) = SharedDeque::pair();
+        let dispatcher_new = Dispatcher::builder()
+            .handler(|r| {
+                r.static_key(b"-")
+                    .deserialize_message()
+                    .handler(async move |message: i32| {
+                        tx.push_back(message);
+                    })
+            })
+            .finish();
+
+        let ex = LocalExecutor::new();
+        let (listen_at, _) = dispatcher.listen_at(&path);
         let (conn, sender) = Dispatcher::default().connect_to(&path);
 
-        let listen_at_initial = ex.spawn(listen_at);
+        let mut listen_at = ex.spawn(listen_at);
         let conn = ex.spawn(conn);
 
         block_on(ex.run(async {
-            let key = b"-";
-            let body = &String::from("Hello");
-            let result = sender.send_serialized(Message { key, body });
-            assert_matches!(result, Ok(..));
-            assert_eq!(
-                rx.pop_front()
-                    .timeout(Duration::from_millis(50))
-                    .await
-                    .unwrap(),
-                body.as_str()
-            );
-
-            let (rx, tx) = SharedDeque::pair();
-            let (listen_at, _) = Dispatcher::builder()
-                .handler(|r| {
-                    r.static_key(b"-")
-                        .deserialize_message()
-                        .handler(async move |message: i32| {
-                            tx.push_back(message);
-                        })
-                })
-                .finish()
-                .listen_at(&path);
-            let listen_at = ex.spawn(listen_at);
-
-            Timer::after(Duration::from_millis(50)).await;
-
-            let body = &(i32::MAX / 3);
-            let result = sender.send_serialized(Message { key, body });
-            assert_matches!(result, Ok(..));
-            assert_eq!(
-                rx.pop_front()
-                    .timeout(Duration::from_millis(50))
-                    .await
-                    .unwrap(),
-                i32::MAX / 3
-            );
-
-            let (conn, listen_at) = ::futures_lite::future::zip(
-                conn.timeout(Duration::from_millis(100)),
-                listen_at.timeout(Duration::from_millis(100)),
-            )
-            .await;
-
-            assert_matches!(conn, Timeout::Timeout);
-            assert_matches!(listen_at, Timeout::Timeout);
             assert_matches!(
-                listen_at_initial.timeout(Duration::from_millis(50)).await,
+                listen_at.timeout_mut(Duration::from_millis(210)).await,
+                Timeout::Timeout
+            );
+
+            assert_matches!(sender.send_serialized(message), Ok(..));
+            assert_eq!(
+                rx.pop_front()
+                    .timeout(Duration::from_millis(50))
+                    .await
+                    .unwrap(),
+                body
+            );
+
+            let (listen_at_new, _) = dispatcher_new.listen_at(&path);
+            let mut listen_at_new = ex.spawn(listen_at_new);
+
+            assert_matches!(
+                listen_at_new.timeout_mut(Duration::from_millis(210)).await,
+                Timeout::Timeout
+            );
+
+            assert_matches!(
+                listen_at.timeout(Duration::from_millis(50)).await,
                 Timeout::Value(Err(ListenError::Unlinked))
+            );
+
+            assert_matches!(sender.send_serialized(message_new), Ok(..));
+            assert_eq!(
+                rx_new
+                    .pop_front()
+                    .timeout(Duration::from_millis(50))
+                    .await
+                    .unwrap(),
+                body_new
+            );
+
+            assert_matches!(
+                conn.timeout(Duration::from_millis(210)).await,
+                Timeout::Timeout
             );
         }))
     }
