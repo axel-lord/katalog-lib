@@ -1,6 +1,6 @@
 //! Dispatch incoming messages to handlers.
 
-use ::core::{cell::RefCell, fmt::Debug, mem::DropGuard, pin::pin, time::Duration};
+use ::core::{cell::RefCell, fmt::Debug, mem::DropGuard, time::Duration};
 use ::std::{
     collections::{HashMap, btree_map::BTreeMap},
     fs::{self, File},
@@ -32,6 +32,91 @@ use crate::{
 
 mod handler_fn;
 pub mod register;
+
+/// A pair of a task and handle.
+#[derive(Debug)]
+struct TaskPair {
+    /// Task with the given handle.
+    task: Task<()>,
+    /// Handle in use by task.
+    handle: Option<OutgoingSender>,
+}
+
+/// A set of tasks.
+#[derive(Debug, Default)]
+struct TaskSet {
+    /// Tasks in set.
+    tasks: RefCell<BTreeMap<u64, TaskPair>>,
+}
+
+impl TaskSet {
+    /// Insert a new task.
+    async fn insert(&self, id: u64, task: Task<()>, handle: OutgoingSender) {
+        self.tasks.borrow_mut().insert(
+            id,
+            TaskPair {
+                task,
+                handle: Some(handle),
+            },
+        );
+    }
+
+    /// Forward received messages to all tasks.
+    async fn receive(self: Rc<Self>, rx: SharedDeque<Outgoing>) {
+        loop {
+            let message = rx.pop_front().await;
+            for TaskPair { handle, .. } in self.tasks.borrow().values() {
+                let Some(handle) = handle else {
+                    continue;
+                };
+                _ = handle.send_raw(message.clone());
+            }
+        }
+    }
+
+    /// Wrap a future, removing a task from the set after it finishes.
+    async fn wrap(self: Rc<Self>, id: u64, future: impl Future<Output = ()>) {
+        future.await;
+        self.tasks.borrow_mut().remove(&id);
+    }
+
+    /// Kill the channels of all task in set.
+    async fn kill_channels(&self) {
+        loop {
+            let Some((_, pair)) = self.tasks.borrow_mut().pop_first() else {
+                return;
+            };
+            let TaskPair { task, handle } = pair;
+            if let Some(handle) = handle {
+                handle.kill_channel();
+            }
+
+            if let Timeout::Timeout = task.timeout(Duration::from_secs(5)).await {
+                ::log::error!("task await timed out after closing channel");
+            };
+        }
+    }
+}
+
+/// Create a future which runs until the number of links to a file reaches 0.
+async fn check_nlinks(file: File, pfx: &'static str) {
+    trace!("{pfx} file checking started");
+    loop {
+        Timer::after(Duration::from_millis(200)).await;
+        let meta = match file.metadata() {
+            Ok(meta) => meta,
+            Err(err) => {
+                ::log::warn!("{pfx} could not aquire file metadata\n{err}");
+                break;
+            }
+        };
+        trace!("{pfx} nlink: {}", meta.nlink());
+        if meta.nlink() < 1 {
+            break;
+        }
+    }
+    trace!("{pfx} file checking stopped");
+}
 
 /// Error returned when a message cannot be dispatched due to a handler for it's key not being
 /// registered.
@@ -388,25 +473,6 @@ impl Dispatcher {
                 let tx = handle.clone();
                 let rx = rx.clone();
 
-                let check_nlinks = async move {
-                    trace!("file checking started");
-                    loop {
-                        Timer::after(Duration::from_millis(200)).await;
-                        let meta = match file.metadata() {
-                            Ok(meta) => meta,
-                            Err(err) => {
-                                ::log::warn!("could not aquire file metadata\n{err}");
-                                break;
-                            }
-                        };
-                        trace!("nlink: {}", meta.nlink());
-                        if meta.nlink() < 1 {
-                            break;
-                        }
-                    }
-                    trace!("file checking stopped");
-                };
-
                 ex.spawn(async move {
                     loop {
                         let message = rx.pop_front().await;
@@ -417,7 +483,7 @@ impl Dispatcher {
                 })
                 .detach();
 
-                ex.run(future.or(check_nlinks)).await
+                ex.run(future.or(check_nlinks(file, "connect_to"))).await
             }
         };
 
@@ -431,57 +497,21 @@ impl Dispatcher {
         self,
         listener: UnixListener,
         rx: SharedDeque<Outgoing>,
-        file: Option<File>,
     ) -> Result<!, ListenError> {
         let _d = DropGuard::new((), |_| trace!("listener dropped"));
         let dispatcher = self;
         let mut counter = 0u64;
-        let tasks = Rc::new(RefCell::new(BTreeMap::<
-            u64,
-            (Task<()>, Option<OutgoingSender>),
-        >::new()));
+        let tasks: Rc<TaskSet> = Rc::default();
+
         let ex = LocalExecutor::new();
 
-        let receive = {
-            let tasks = Rc::clone(&tasks);
-            ex.spawn(async move {
-                loop {
-                    let message = rx.pop_front().await;
-                    for (_, handle) in tasks.borrow().values() {
-                        let Some(handle) = handle else {
-                            continue;
-                        };
-                        _ = handle.send_raw(message.clone());
-                    }
-                }
-            })
-        };
+        let receive = ex.spawn(tasks.clone().receive(rx));
 
         let err = ex
             .run(async {
                 loop {
                     counter += 1;
-                    let mut conn = pin!(listener.accept());
-                    let conn = loop {
-                        match conn.timeout_mut(Duration::from_millis(200)).await {
-                            Timeout::Timeout => {
-                                if let Some(file) = &file {
-                                    match file.metadata() {
-                                        Ok(meta) => {
-                                            if meta.nlink() < 1 {
-                                                break Err(ListenError::Unlinked);
-                                            }
-                                        }
-                                        Err(err) => {
-                                            ::log::warn!("could not aquire file metadata\n{err}");
-                                            break Err(ListenError::Metadata(err));
-                                        }
-                                    }
-                                }
-                            }
-                            Timeout::Value(conn) => break conn.map_err(ListenError::Accept),
-                        }
-                    };
+                    let conn = listener.accept().await.map_err(ListenError::Accept);
 
                     let (stream, _addr) = match conn {
                         Ok(conn) => conn,
@@ -489,31 +519,14 @@ impl Dispatcher {
                     };
 
                     let (future, handle) = dispatcher.clone().connect(stream);
-                    let task = {
-                        let tasks = Rc::clone(&tasks);
-                        ex.spawn(async move {
-                            future.await;
-                            tasks.borrow_mut().remove(&counter);
-                        })
-                    };
-
-                    tasks.borrow_mut().insert(counter, (task, Some(handle)));
+                    let task = ex.spawn(tasks.clone().wrap(counter, future));
+                    tasks.insert(counter, task, handle).await;
                 }
             })
             .await;
         drop(receive);
 
-        loop {
-            let Some((_, (task, handle))) = tasks.borrow_mut().pop_last() else {
-                break;
-            };
-            if let Some(handle) = handle {
-                handle.kill_channel();
-            }
-            if let Timeout::Timeout = task.timeout(Duration::from_secs(5)).await {
-                ::log::error!("task await timed out after closing channel");
-            };
-        }
+        tasks.kill_channels().await;
 
         Err(err)
     }
@@ -544,7 +557,13 @@ impl Dispatcher {
                 .open(socket_path.as_path())
                 .map_err(ListenError::OpenFile)?;
             fs::rename(socket_path.as_path(), path).map_err(ListenError::Rename)?;
-            dispatcher.listen(listener, rx, Some(file)).await
+            dispatcher
+                .listen(listener, rx)
+                .or(async {
+                    check_nlinks(file, "listen_at").await;
+                    Err(ListenError::Unlinked)
+                })
+                .await
         };
         let tx = Sender::new(tx);
         (future, tx)
@@ -850,7 +869,8 @@ mod tests {
                 panic!("conn timed out when it should have closed");
             };
 
-            assert_matches!(conn, ConnectError::NotFound(..));
+            // We have to check for either as the listener may have stopped already.
+            assert_matches!(conn, ConnectError::NotFound(..) | ConnectError::Connect(..));
             assert_matches!(listen_at, ListenError::Unlinked);
         }))
     }
