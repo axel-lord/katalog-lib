@@ -101,10 +101,10 @@ impl TaskSet {
 }
 
 /// Create a future which runs until the number of links to a file reaches 0.
-async fn check_nlinks(file: File, pfx: &'static str) {
+async fn check_nlinks(file: File, pfx: &'static str, config: &Config) {
     trace!("{pfx} file checking started");
     loop {
-        Timer::after(Duration::from_millis(200)).await;
+        Timer::after(config.nlink_check_sleep).await;
         let meta = match file.metadata() {
             Ok(meta) => meta,
             Err(err) => {
@@ -448,22 +448,23 @@ impl Dispatcher {
         let dispatcher = self;
 
         let future = async move {
+            let config = dispatcher.config();
             loop {
                 let dispatcher = Dispatcher::clone(&dispatcher);
 
-                let mut counter = 0;
+                let mut counter = 0u32;
                 let (stream, file) = loop {
                     counter += 1;
                     trace!("conn attempt {counter}");
                     match establish(path).await {
                         Ok(conn) => break conn,
                         Err(err) => {
-                            if counter >= 3 {
+                            if counter >= config.connection_attempts {
                                 return Err(err);
                             }
                         }
                     }
-                    Timer::after(Duration::from_millis(30 * counter)).await;
+                    Timer::after(config.connection_attempt_delay * counter).await;
                 };
 
                 let ex = LocalExecutor::new();
@@ -481,7 +482,8 @@ impl Dispatcher {
                 })
                 .detach();
 
-                ex.run(future.or(check_nlinks(file, "connect_to"))).await
+                ex.run(future.or(check_nlinks(file, "connect_to", &config)))
+                    .await
             }
         };
 
@@ -555,10 +557,11 @@ impl Dispatcher {
                 .open(socket_path.as_path())
                 .map_err(ListenError::OpenFile)?;
             fs::rename(socket_path.as_path(), path).map_err(ListenError::Rename)?;
+            let config = dispatcher.config();
             dispatcher
                 .listen(listener, rx)
                 .or(async {
-                    check_nlinks(file, "listen_at").await;
+                    check_nlinks(file, "listen_at", &config).await;
                     Err(ListenError::Unlinked)
                 })
                 .await
