@@ -50,3 +50,4 @@ pin-project-lite = "0.2.19"
 katalog-lib-test-help = { path = "test-help" }
 libc = "0.2.192"
 uuid = "1.29.3"
+katalog-lib-ipc = { path = "ipc" }
