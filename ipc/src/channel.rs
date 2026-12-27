@@ -1,12 +1,9 @@
 //! Message channel.
 
-use ::core::{
-    ops::ControlFlow::{self, Break, Continue},
-    time::Duration,
-};
+use ::core::ops::ControlFlow::{self, Break, Continue};
 use ::std::{
     io::{self, ErrorKind},
-    time::Instant,
+    rc::Rc,
 };
 
 use ::async_net::unix::UnixStream;
@@ -14,8 +11,9 @@ use ::bytes::{Bytes, BytesMut};
 use ::futures_lite::io::{AsyncReadExt, AsyncWriteExt};
 use ::katalog_lib_timeout::{Timeout, TimeoutExt};
 use ::katalog_lib_unsync::{SharedDeque, WeakDeque};
+use ::log::trace;
 
-use crate::util::MessageSize;
+use crate::{Config, util::MessageSize};
 
 /// Reason reading/writing from/to a stream stopped, not
 /// including errors.
@@ -36,127 +34,93 @@ pub(crate) enum Stop {
 async fn write_to_stream(
     stream: &mut UnixStream,
     buf: &[u8],
-    write_timeout: Duration,
-    write_interrupt: Duration,
+    config: &Config,
     break_condition: Option<&dyn Fn() -> bool>,
 ) -> ControlFlow<Result<Stop, io::Error>> {
-    let start = Instant::now();
     if buf.is_empty() {
         return Continue(());
     }
-    let mut write_all = stream.write_all(buf);
-    loop {
-        match write_all.timeout_mut(write_interrupt).await {
-            Timeout::Timeout => {
-                if let Some(break_condition) = break_condition
-                    && break_condition()
-                {
-                    return Break(Ok(Stop::Break));
+    let write_interrupt = config.write_interrupt;
+    let write_buf = async move {
+        let mut write_all = stream.write_all(buf);
+        loop {
+            match write_all.timeout_mut(write_interrupt).await {
+                Timeout::Value(Ok(())) => {
+                    break Continue(());
                 }
-                if Instant::now() - start > write_timeout {
-                    return Break(Err(io::Error::other("stream considered abandoned")));
-                }
-            }
-            Timeout::Value(result) => match result {
-                Ok(_) => return Continue(()),
-                Err(err) => match err.kind() {
+                Timeout::Value(Err(err)) => match err.kind() {
                     ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof => {
-                        return Break(Ok(Stop::Eof));
+                        break Break(Ok(Stop::Eof));
                     }
-                    _ => return Break(Err(err)),
+                    _ => break Break(Err(err)),
                 },
-            },
+                Timeout::Timeout => {
+                    if let Some(break_condition) = break_condition
+                        && break_condition()
+                    {
+                        break Break(Ok(Stop::Eof));
+                    }
+                }
+            };
         }
+    };
+
+    match write_buf.timeout(config.write_timeout).await {
+        Timeout::Value(result) => result,
+        Timeout::Timeout => Break(Err(io::Error::other("stream considered abandoned"))),
     }
 }
 
 /// Write a message with size 0 to writer
 async fn ping(
     stream: &mut UnixStream,
-    write_timeout: Duration,
-    write_interrupt: Duration,
+    config: &Config,
     break_condition: Option<&dyn Fn() -> bool>,
 ) -> ControlFlow<Result<Stop, io::Error>> {
-    write_to_stream(stream, &[], write_timeout, write_interrupt, break_condition).await
+    let null: MessageSize = 0;
+    let result = write_to_stream(stream, &null.to_be_bytes(), config, break_condition).await;
+    trace!("sent ping {result:?}");
+    result
 }
 
 /// Read a fixed size message from stream.
 async fn read_from_stream(
     stream: &mut UnixStream,
     buf: &mut [u8],
-    read_timeout: Duration,
-    read_interrupt: Duration,
+    config: &Config,
     break_condition: Option<&dyn Fn() -> bool>,
 ) -> ControlFlow<Result<Stop, io::Error>> {
-    let start = Instant::now();
     if buf.is_empty() {
         return Continue(());
     }
-    let mut read_exact = stream.read_exact(buf);
-    loop {
-        match read_exact.timeout_mut(read_interrupt).await {
-            Timeout::Timeout => {
-                if let Some(break_condition) = break_condition
-                    && break_condition()
-                {
-                    return Break(Ok(Stop::Break));
+    let read_interrupt = config.read_interrupt;
+    let read_to_buf = async move {
+        let mut read_exact = stream.read_exact(buf);
+        loop {
+            match read_exact.timeout_mut(read_interrupt).await {
+                Timeout::Value(Ok(())) => {
+                    break Continue(());
                 }
-                if Instant::now() - start > read_timeout {
-                    return Break(Err(io::Error::other("stream considered abandoned")));
+                Timeout::Value(Err(err)) => match err.kind() {
+                    ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof => {
+                        break Break(Ok(Stop::Eof));
+                    }
+                    _ => break Break(Err(err)),
+                },
+                Timeout::Timeout => {
+                    if let Some(break_condition) = break_condition
+                        && break_condition()
+                    {
+                        break Break(Ok(Stop::Eof));
+                    }
                 }
             }
-            Timeout::Value(result) => match result {
-                Ok(_) => return Continue(()),
-                Err(err) => match err.kind() {
-                    ErrorKind::BrokenPipe | ErrorKind::UnexpectedEof => {
-                        return Break(Ok(Stop::Eof));
-                    }
-                    _ => return Break(Err(err)),
-                },
-            },
         }
-    }
-}
+    };
 
-/// Configuration of a channel.
-#[derive(Debug, Clone)]
-pub struct ChannelConfig {
-    /// Timeout between interrupts when reading from stream.
-    read_interrupt: Duration,
-    /// Timeout between interrupts when writing to stream.
-    write_interrupt: Duration,
-    /// Timeout between interrupts when receiving outgoing messages.
-    receive_interrupt: Duration,
-    /// Timeout when writing to stream after which the stream is considered abandoned.
-    write_timeout: Duration,
-    /// Timeout when reading from a stream after which the stream is considered abandoned.
-    /// Write end should ping the stream at a lower rate (write_interrupt) to avoid this
-    /// when nothing is sent.
-    read_timeout: Duration,
-    /// Max received message size.
-    max_received_size: MessageSize,
-    /// Max sent message size.
-    max_sent_size: MessageSize,
-}
-
-impl ChannelConfig {
-    /// Create a new config with default values.
-    pub const fn new() -> Self {
-        Self {
-            read_interrupt: Duration::from_millis(200),
-            write_interrupt: Duration::from_millis(200),
-            receive_interrupt: Duration::from_millis(200),
-            write_timeout: Duration::from_secs(5),
-            read_timeout: Duration::from_secs(5),
-            max_received_size: 4_294_967_295,
-            max_sent_size: 4_294_967_295,
-        }
-    }
-}
-
-impl Default for ChannelConfig {
-    fn default() -> Self {
-        Self::new()
+    match read_to_buf.timeout(config.read_timeout).await {
+        Timeout::Value(result) => result,
+        Timeout::Timeout => Break(Err(io::Error::other("stream considered abandoned"))),
     }
 }
 
@@ -171,21 +135,15 @@ struct Incoming(Bytes);
 async fn receive_incoming(
     sender: WeakDeque<Incoming>,
     mut stream: UnixStream,
-    config: &ChannelConfig,
+    config: Rc<Config>,
 ) -> Result<Stop, io::Error> {
     let break_condition: &dyn Fn() -> bool = &|| sender.is_disconnected();
     let break_condition = Some(break_condition);
 
     let mut buf = [0u8; size_of::<MessageSize>()];
     loop {
-        if let Break(result) = read_from_stream(
-            &mut stream,
-            &mut buf,
-            config.read_timeout,
-            config.read_interrupt,
-            break_condition,
-        )
-        .await
+        if let Break(result) =
+            read_from_stream(&mut stream, &mut buf, &config, break_condition).await
         {
             return result;
         }
@@ -210,14 +168,8 @@ async fn receive_incoming(
         let message_size = message_size.try_into().map_err(io::Error::other)?;
         let mut buf = BytesMut::zeroed(message_size);
 
-        if let Break(result) = read_from_stream(
-            &mut stream,
-            &mut buf,
-            config.read_timeout,
-            config.read_interrupt,
-            break_condition,
-        )
-        .await
+        if let Break(result) =
+            read_from_stream(&mut stream, &mut buf, &config, break_condition).await
         {
             return result;
         }
@@ -244,7 +196,7 @@ pub(crate) enum Outgoing {
 async fn send_outgoing(
     receiver: WeakDeque<Outgoing>,
     mut stream: UnixStream,
-    config: &ChannelConfig,
+    config: Rc<Config>,
 ) -> Result<Stop, io::Error> {
     let break_condition: &dyn Fn() -> bool = &|| receiver.is_disconnected();
     let break_condition = Some(break_condition);
@@ -257,14 +209,8 @@ async fn send_outgoing(
                     if receiver.is_disconnected() {
                         return Ok(Stop::Break);
                     }
-                    if let Break(result) = ping(
-                        &mut stream,
-                        config.write_timeout,
-                        config.write_interrupt,
-                        break_condition,
-                    )
-                    .await
-                    {
+                    if let Break(result) = ping(&mut stream, &config, break_condition).await {
+                        trace!("ping results in return");
                         return result;
                     }
                 }
@@ -286,14 +232,8 @@ async fn send_outgoing(
                 }
 
                 let buf = message_size.to_le_bytes();
-                if let Break(result) = write_to_stream(
-                    &mut stream,
-                    &buf,
-                    config.write_timeout,
-                    config.write_interrupt,
-                    break_condition,
-                )
-                .await
+                if let Break(result) =
+                    write_to_stream(&mut stream, &buf, &config, break_condition).await
                 {
                     return result;
                 }
@@ -303,28 +243,16 @@ async fn send_outgoing(
                     continue;
                 }
 
-                if let Break(result) = write_to_stream(
-                    &mut stream,
-                    &message,
-                    config.write_timeout,
-                    config.write_interrupt,
-                    break_condition,
-                )
-                .await
+                if let Break(result) =
+                    write_to_stream(&mut stream, &message, &config, break_condition).await
                 {
                     return result;
                 }
             }
             Outgoing::Kill => {
                 let message = &MessageSize::MAX.to_le_bytes();
-                if let Break(result) = write_to_stream(
-                    &mut stream,
-                    message,
-                    config.write_timeout,
-                    config.write_interrupt,
-                    break_condition,
-                )
-                .await
+                if let Break(result) =
+                    write_to_stream(&mut stream, message, &config, break_condition).await
                 {
                     return result;
                 }
@@ -345,22 +273,17 @@ pub(crate) struct Handle {
 }
 
 impl Handle {
-    /// Send a kill message to the outgoing channel and drop all handles.
-    pub fn kill(self) {
-        let Self { tx, rx } = self;
-        drop(rx);
-        tx.push_back(Outgoing::Kill);
-    }
-
-    /// Send a raw message through the outgoing sender.
-    pub(crate) fn send_raw(&self, message: Outgoing) {
-        self.tx.push_back(message);
-    }
-
     /// Get an outging sender for this handle.
-    pub fn sender(&self) -> OutgoingSender {
+    pub fn outgoing(&self) -> OutgoingSender {
         OutgoingSender {
             weak: self.tx.downgrade(),
+        }
+    }
+
+    /// Get an outgoing receiver for this handle.
+    pub fn incoming(&self) -> IncomingReceiver {
+        IncomingReceiver {
+            weak: self.rx.downgrade(),
         }
     }
 }
@@ -426,76 +349,89 @@ impl IncomingReceiver {
     }
 }
 
-/// Result of joining ipc channel.
+/// A Created channel.
 #[derive(Debug)]
-pub(crate) struct ChannelResult {
-    /// Result for reader end.
-    pub read_incoming: Result<Stop, io::Error>,
-    /// Result for writer end.
-    pub write_outgoing: Result<Stop, io::Error>,
+pub(crate) struct Channel<FR, FW> {
+    /// Future reading incoming messages.
+    pub read_incoming: FR,
+    /// Future writing outgoing messages.
+    pub write_outgoing: FW,
+    /// Handle for the read and write queues.
+    pub handle: Handle,
 }
 
-/// Create a channel with unbounded intra-process senders and receivers.
-pub(crate) fn unbounded(
+impl<FR, FW> Channel<FR, FW> {}
+/// Create a new channel.
+pub fn new_channel(
     stream: UnixStream,
-) -> (
-    impl Future<Output = ChannelResult>,
-    Handle,
-    OutgoingSender,
-    IncomingReceiver,
-) {
+    config: Rc<Config>,
+) -> Channel<impl Future<Output = io::Result<Stop>>, impl Future<Output = io::Result<Stop>>> {
     let (tx, outgoing_receiver) = SharedDeque::pair();
     let (incoming_sender, rx) = SharedDeque::pair();
-    let incoming = IncomingReceiver {
-        weak: rx.downgrade(),
-    };
-    let outgoing = OutgoingSender {
-        weak: tx.downgrade(),
-    };
     let handle = Handle { tx, rx };
 
-    (
-        async move {
-            let config = ChannelConfig::new();
-            let receiver_stream = stream.clone();
-            let writer_stream = stream;
-            let recv = receive_incoming(incoming_sender.into_weak(), receiver_stream, &config);
-            let send = send_outgoing(outgoing_receiver.into_weak(), writer_stream, &config);
-            let (read_incoming, write_outgoing) = ::futures_lite::future::zip(recv, send).await;
-            ChannelResult {
-                read_incoming,
-                write_outgoing,
-            }
-        },
+    let receiver_stream = stream;
+    let writer_stream = receiver_stream.clone();
+
+    let incoming_sender = incoming_sender.into_weak();
+    let outgoing_receiver = outgoing_receiver.into_weak();
+
+    let read_config = Rc::clone(&config);
+    let read_incoming = async move {
+        let result = receive_incoming(incoming_sender, receiver_stream, read_config).await;
+        trace!("receive_incoming finished");
+        result
+    };
+    let write_outgoing = async move {
+        let result = send_outgoing(outgoing_receiver, writer_stream, config).await;
+        trace!("send_outgoing finished");
+        result
+    };
+
+    Channel {
+        read_incoming,
+        write_outgoing,
         handle,
-        outgoing,
-        incoming,
-    )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use ::core::time::Duration;
 
+    use ::futures_lite::future::Zip;
+    use ::katalog_lib_test_help::init_log;
     use ::pretty_assertions::*;
 
     use super::*;
 
-    /// Initialize the loger.
-    fn init_log() {
-        _ = ::env_logger::builder()
-            .filter_level(::log::LevelFilter::Info)
-            .is_test(true)
-            .try_init();
+    /// Split channel into a future driving both reads and writes, and the handle.
+    ///
+    /// The output of the future is a tuple of the read and write result.
+    pub fn into_future<FR, FW>(this: Channel<FR, FW>) -> (Zip<FR, FW>, Handle)
+    where
+        FR: Future,
+        FW: Future,
+    {
+        let Channel {
+            read_incoming,
+            write_outgoing,
+            handle,
+        } = this;
+        let future = ::futures_lite::future::zip(read_incoming, write_outgoing);
+        (future, handle)
     }
 
     #[test]
     fn simple_sync_test() {
         init_log();
+        let config = Rc::new(Config::new());
         let (stream_a, stream_b) = UnixStream::pair().unwrap();
 
-        let (channel_a, h_a, outgoing, _) = unbounded(stream_a);
-        let (channel_b, h_b, _, incoming) = unbounded(stream_b);
+        let (channel_a, h_a) = into_future(new_channel(stream_a, config.clone()));
+        let (channel_b, h_b) = into_future(new_channel(stream_b, config.clone()));
+        let outgoing = h_a.outgoing();
+        let incoming = h_b.incoming();
 
         let executor = ::async_executor::LocalExecutor::new();
 
@@ -519,8 +455,12 @@ mod tests {
             drop((h_a, h_b));
             ::log::info!("waiting for stop");
 
-            task_a.timeout_mut(Duration::from_secs(5)).await.unwrap();
-            task_b.timeout_mut(Duration::from_secs(5)).await.unwrap();
+            let (a_r, a_w) = task_a.timeout_mut(Duration::from_secs(5)).await.unwrap();
+            a_r.unwrap();
+            a_w.unwrap();
+            let (b_r, b_w) = task_b.timeout_mut(Duration::from_secs(5)).await.unwrap();
+            b_r.unwrap();
+            b_w.unwrap();
         }));
     }
 }
