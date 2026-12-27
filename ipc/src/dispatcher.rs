@@ -16,7 +16,7 @@ use ::async_net::unix::{UnixListener, UnixStream};
 use ::bytes::Bytes;
 use ::futures_lite::FutureExt;
 use ::katalog_lib_timeout::{Timeout, TimeoutExt};
-use ::katalog_lib_unsync::{RwLock, SharedDeque};
+use ::katalog_lib_unsync::SharedDeque;
 use ::log::trace;
 use ::serde::Serialize;
 use ::uuid::Uuid;
@@ -246,8 +246,7 @@ impl DispatcherBuilder {
     /// Finish building dispatcher.
     pub fn finish(self) -> Dispatcher {
         Dispatcher {
-            config: Rc::clone(&self.config),
-            inner: Rc::new(RwLock::new(self)),
+            inner: Rc::new(self),
         }
     }
 
@@ -284,12 +283,10 @@ impl DispatcherBuilder {
 /// is as such cheap to clone, however this also means any
 /// updates to the available handlers will be reflected in
 /// all clones.
-#[derive(Clone, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct Dispatcher {
     /// inner state.
-    inner: Rc<RwLock<DispatcherBuilder>>,
-    /// Config, same as the one in the builder, used to avoid locking.
-    config: Rc<Config>,
+    inner: Rc<DispatcherBuilder>,
 }
 
 impl Dispatcher {
@@ -300,59 +297,31 @@ impl Dispatcher {
 
     /// Get dispatcher config.
     pub(crate) fn config(&self) -> Rc<Config> {
-        Rc::clone(&self.config)
-    }
-
-    /// Register a handler.
-    ///
-    /// Returns `self` to allow for chaining.
-    pub async fn register<F>(&self, f: F) -> &Self
-    where
-        F: for<'d> FnOnce(InitialRegister<'d>) -> InitialRegister<'d>,
-    {
-        self.inner.write().await.handler_(f);
-        self
-    }
-
-    /// Remove a handler from the dispatcher.
-    ///
-    /// If the handler was registered `true` is returned,
-    /// otherwise `false` is returned.
-    pub async fn remove(&self, key: &[u8]) -> bool {
-        self.inner.write().await.handlers.remove(key).is_some()
-    }
-
-    /// Remove fallback handler from the dispatcher.
-    ///
-    /// If the handler was registered `true` is returned,
-    /// otherwise `false` is returned.
-    pub async fn remove_fallback(&self) -> bool {
-        self.inner.write().await.fallback.take().is_some()
+        Rc::clone(&self.inner.config)
     }
 
     /// Returns `true` if a handler for the given key is registered,
     /// otherwise `false`.
-    pub async fn has_handler(&self, key: &[u8]) -> bool {
-        self.inner.read().await.handlers.contains_key(key)
+    pub fn has_handler(&self, key: &[u8]) -> bool {
+        self.inner.handlers.contains_key(key)
     }
 
     /// Returns `true` if the dispatcher has a fallback handler
     /// registered, otherwise `false`.
-    pub async fn has_fallback(&self) -> bool {
-        self.inner.read().await.fallback.is_some()
+    pub fn has_fallback(&self) -> bool {
+        self.inner.fallback.is_some()
     }
 
     /// Get handler with the given key, or fallback handler if there is no handler
     /// with the key.
-    async fn get_handler(
+    fn get_handler(
         &self,
         key: Bytes,
         message: Bytes,
     ) -> Result<(HandlerFn, Bytes), MissingHandlerError> {
-        let inner = self.inner.read().await;
-        if let Some(handler) = inner.handlers.get(&key).cloned() {
+        if let Some(handler) = self.inner.handlers.get(&key).cloned() {
             Ok((handler, message))
-        } else if let Some(handler) = inner.fallback.clone() {
+        } else if let Some(handler) = self.inner.fallback.clone() {
             Ok((handler, message))
         } else {
             Err(MissingHandlerError { key, message })
@@ -364,9 +333,9 @@ impl Dispatcher {
     /// # Errors
     /// If the key of the message can't be extracted.
     /// Or if no dispatcher exists for the key of the message and no fallback handler is set.
-    pub(crate) async fn dispatch(&self, message: Bytes) -> Result<BoundHandlerFn, DispatchError> {
+    pub(crate) fn dispatch(&self, message: Bytes) -> Result<BoundHandlerFn, DispatchError> {
         let (key, message) = extract_key_message(message)?;
-        let (handler, message) = self.get_handler(key.clone(), message).await?;
+        let (handler, message) = self.get_handler(key.clone(), message)?;
         Ok(handler.bind(key, message))
     }
 
@@ -390,7 +359,7 @@ impl Dispatcher {
 
         (
             async move {
-                if let Some(welcome) = &dispatcher.inner.read().await.welcome {
+                if let Some(welcome) = &dispatcher.inner.welcome {
                     _ = handle
                         .outgoing()
                         .send_raw(Outgoing::Message(welcome.clone()));
@@ -419,7 +388,7 @@ impl Dispatcher {
                             break;
                         };
 
-                        match dispatcher.dispatch(message).await {
+                        match dispatcher.dispatch(message) {
                             Ok(handler) => ex.spawn(handler.handle(tx.clone())).detach(),
                             Err(err) => {
                                 ::log::error!("failed to dispatch handler for message\n{err}")
@@ -598,26 +567,9 @@ impl Dispatcher {
         (future, tx)
     }
 
-    /// Create a deep clone of `self`, with the same handlers and fallback.
-    pub async fn deep_clone(&self) -> Self {
-        self.inner.read().await.clone().finish()
-    }
-}
-
-impl Debug for Dispatcher {
-    fn fmt(&self, f: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
-        f.debug_struct("Dispatcher")
-            .field(
-                "inner",
-                &::core::fmt::from_fn(|f| {
-                    if let Some(inner) = self.inner.try_read() {
-                        <DispatcherBuilder as Debug>::fmt(&inner, f)
-                    } else {
-                        f.write_str("<could not aquire lock>")
-                    }
-                }),
-            )
-            .finish()
+    /// Get a clone of the builder used to build this dispatcher.
+    pub fn clone_builder(&self) -> DispatcherBuilder {
+        (*self.inner).clone()
     }
 }
 
