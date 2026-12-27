@@ -9,10 +9,10 @@ use ::futures_lite::{FutureExt, future::BoxedLocal};
 use crate::channel::OutgoingSender;
 
 /// Handler function not expecting to respond.
-type NoResponseHandlerFn = Rc<dyn 'static + Fn(Bytes) -> BoxedLocal<()>>;
+type NoResponseHandlerFn = Rc<dyn 'static + Fn(Bytes, Bytes) -> BoxedLocal<()>>;
 
 /// Handler function expecting to respond in some way.
-type WithResponseHandlerFn = Rc<dyn 'static + Fn(Bytes, OutgoingSender) -> BoxedLocal<()>>;
+type WithResponseHandlerFn = Rc<dyn 'static + Fn(Bytes, Bytes, OutgoingSender) -> BoxedLocal<()>>;
 
 /// Dispatch handler.
 #[derive(Clone)]
@@ -63,10 +63,10 @@ impl BoundHandlerFn {
             handler_fn,
         } = self;
         HandleMessageFuture::new(
-            key,
+            key.clone(),
             match handler_fn {
-                HandlerFn::NoResponse(handler) => handler(message),
-                HandlerFn::WithResponse(handler) => handler(message, sender),
+                HandlerFn::NoResponse(handler) => handler(key, message),
+                HandlerFn::WithResponse(handler) => handler(key, message, sender),
             },
         )
     }
@@ -80,9 +80,9 @@ impl BoundHandlerFn {
             handler_fn,
         } = self;
         Some(HandleMessageFuture::new(
-            key,
+            key.clone(),
             match handler_fn {
-                HandlerFn::NoResponse(handler) => handler(message),
+                HandlerFn::NoResponse(handler) => handler(key, message),
                 HandlerFn::WithResponse(_) => return None,
             },
         ))

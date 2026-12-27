@@ -31,7 +31,7 @@ use crate::{
 };
 
 mod handler_fn;
-pub mod register;
+pub(crate) mod register;
 
 /// A pair of a task and handle.
 #[derive(Debug)]
@@ -204,23 +204,31 @@ pub struct DispatcherBuilder {
 }
 
 impl DispatcherBuilder {
+    /// Insert a handler.
+    ///
+    /// If no key is specified the handler is used for fallback.
+    pub(crate) fn insert_handler(&mut self, key: Option<Bytes>, handler: HandlerFn) {
+        if let Some(key) = key {
+            self.handlers.insert(key, handler);
+        } else {
+            self.fallback = Some(handler);
+        }
+    }
+
+    /// Add a handler to dispatcher.
+    fn handler_<F>(&mut self, f: F)
+    where
+        F: for<'d> FnOnce(InitialRegister<'d>) -> InitialRegister<'d>,
+    {
+        _ = f(InitialRegister::new(self));
+    }
+
     /// Add a handler to dispatcher.
     pub fn handler<F>(mut self, f: F) -> Self
     where
-        F: FnOnce(InitialRegister) -> register::Finished,
+        F: for<'d> FnOnce(InitialRegister<'d>) -> InitialRegister<'d>,
     {
-        let register::Finished { key, handler } = f(InitialRegister::new());
-        self.handlers.insert(key, handler);
-        self
-    }
-
-    /// Add a fallback to dispatcher.
-    pub fn fallback<F>(mut self, f: F) -> Self
-    where
-        F: FnOnce(InitialRegister<register::WithKey>) -> register::Finished,
-    {
-        let register::Finished { key: _, handler } = f(InitialRegister::new().key(Bytes::new()));
-        self.fallback = Some(handler);
+        self.handler_(f);
         self
     }
 
@@ -273,22 +281,9 @@ impl Dispatcher {
     /// Returns `self` to allow for chaining.
     pub async fn register<F>(&self, f: F) -> &Self
     where
-        F: FnOnce(InitialRegister) -> register::Finished,
+        F: for<'d> FnOnce(InitialRegister<'d>) -> InitialRegister<'d>,
     {
-        let register::Finished { key, handler } = f(InitialRegister::new());
-        self.inner.write().await.handlers.insert(key, handler);
-        self
-    }
-
-    /// Register a fallback handler.
-    ///
-    /// Returns `self` to allow for chaining.
-    pub async fn register_fallback<F>(&self, f: F) -> &Self
-    where
-        F: FnOnce(InitialRegister<register::WithKey>) -> register::Finished,
-    {
-        let register::Finished { key: _, handler } = f(InitialRegister::new().key(Bytes::new()));
-        self.inner.write().await.fallback = Some(handler);
+        self.inner.write().await.handler_(f);
         self
     }
 
@@ -721,28 +716,32 @@ mod tests {
         let recv = Rc::clone(&recv_1);
         let (listen_at, broadcast) = Dispatcher::builder()
             .handler(|r| {
-                r.static_key(KEY1.as_bytes()).deserialize_message().handler(
-                    async move |message: String| {
+                r.static_key(KEY1.as_bytes())
+                    .deserialize_message()
+                    .handler(async move |message: String| {
                         assert_eq!(message.as_str(), "Message From Connection");
                         recv.set(true);
-                    },
-                )
+                    })
+                    .fallback()
+                    .expects_key()
+                    .handler(async |k, m| panic!("unknown message {k:?}: {m:?}"))
             })
-            .fallback(|r| r.handler(async |m| panic!("unknown message {m:?}")))
             .finish()
             .listen_at(&path);
 
         let recv = Rc::clone(&recv_2);
         let (conn, send) = Dispatcher::builder()
             .handler(|r| {
-                r.static_key(KEY2.as_bytes()).deserialize_message().handler(
-                    async move |message: u32| {
+                r.static_key(KEY2.as_bytes())
+                    .deserialize_message()
+                    .handler(async move |message: u32| {
                         assert_eq!(message, u32::MAX / 2);
                         recv.set(true);
-                    },
-                )
+                    })
+                    .fallback()
+                    .expects_key()
+                    .handler(async |k, m| panic!("unknown message {k:?}: {m:?}"))
             })
-            .fallback(|r| r.handler(async |m| panic!("unknown message {m:?}")))
             .finish()
             .connect_to(&path);
 

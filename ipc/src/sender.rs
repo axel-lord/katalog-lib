@@ -41,7 +41,7 @@ impl<'a, T: ?Sized> Message<'a, T> {
     /// Create a message according to a label type, with
     /// the label as key.
     ///
-    /// Unlike [with_label][Sender::with_label] this function accepts
+    /// Unlike [with_label][Message::with_label] this function accepts
     /// [str] labels.
     pub const fn with_str_label<L>(body: &'a T) -> Self
     where

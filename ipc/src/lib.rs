@@ -18,7 +18,7 @@ pub mod error {
 
 pub use crate::{
     config::Config,
-    dispatcher::{Dispatcher, DispatcherBuilder, register},
+    dispatcher::{Dispatcher, DispatcherBuilder, register::Register},
     sender::{Message, Sender},
     util::{KeySize, MessageSize},
 };
