@@ -47,3 +47,6 @@ async-net = "2.0.0"
 futures-lite = "2.7.0"
 katalog-lib-unsync = { path = "unsync" }
 pin-project-lite = "0.2.19"
+katalog-lib-test-help = { path = "test-help" }
+libc = "0.2.192"
+uuid = "1.29.3"

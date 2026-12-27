@@ -14,12 +14,12 @@ futures-lite = { workspace = true }
 katalog-lib-label = { workspace = true }
 katalog-lib-timeout = { workspace = true }
 katalog-lib-unsync = { workspace = true }
-libc = "0.2.192"
+libc = { workspace = true }
 log = { workspace = true }
 rmp-serde = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
-uuid = { version = "1.29.3", features = ["v4"] }
+uuid = { workspace = true, features = ["v4"] }
 
 [lints]
 workspace = true
@@ -27,4 +27,4 @@ workspace = true
 [dev-dependencies]
 env_logger = { workspace = true }
 pretty_assertions = { workspace = true }
-katalog-lib-test-help.path = "../test-help"
+katalog-lib-test-help = { workspace = true }
