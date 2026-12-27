@@ -6,6 +6,10 @@ license.workspace = true
 version.workspace = true
 
 [dependencies]
+katalog-lib-ipc = { workspace = true }
+katalog-lib-label = { workspace = true }
+katalog-lib-timeout = { workspace = true }
+katalog-lib-unsync = { workspace = true }
 
 [lints]
 workspace = true
