@@ -18,16 +18,18 @@ use ::futures_lite::FutureExt;
 use ::katalog_lib_timeout::{Timeout, TimeoutExt};
 use ::katalog_lib_unsync::{RwLock, SharedDeque};
 use ::log::trace;
+use ::serde::Serialize;
 use ::uuid::Uuid;
 
 use crate::{
-    Config, Sender,
+    Config, Message, Sender,
     channel::{Channel, Outgoing, OutgoingSender, new_channel},
     dispatcher::{
         handler_fn::{BoundHandlerFn, HandlerFn},
         register::InitialRegister,
     },
-    util::{KeyExtractionError, extract_key_message},
+    error::SerializeMessageError,
+    util::{KeyExtractionError, KeySizeError, extract_key_message},
 };
 
 mod handler_fn;
@@ -201,6 +203,9 @@ pub struct DispatcherBuilder {
     fallback: Option<HandlerFn>,
     /// Ipc config.
     config: Rc<Config>,
+    /// Welcome message sent to new connections
+    /// of listener. And as first message for connections.
+    welcome: Option<Bytes>,
 }
 
 impl DispatcherBuilder {
@@ -245,6 +250,32 @@ impl DispatcherBuilder {
             inner: Rc::new(RwLock::new(self)),
         }
     }
+
+    /// Set a welcome message.
+    ///
+    /// # Errors
+    /// If the key of the message is too large.
+    pub fn welcome(mut self, message: Message<'_, [u8]>) -> Result<Self, KeySizeError> {
+        self.welcome = Some(message.concat()?);
+        Ok(self)
+    }
+
+    /// Set a welcome message.
+    ///
+    /// The message is serialized.
+    ///
+    /// # Errors
+    /// If the message can't be deserialized, or if the key is too large.
+    pub fn welcome_serialized<T>(
+        mut self,
+        message: Message<'_, T>,
+    ) -> Result<Self, SerializeMessageError>
+    where
+        T: ?Sized + Serialize,
+    {
+        self.welcome = Some(message.serialized()?);
+        Ok(self)
+    }
 }
 
 /// Dispatcher for incoming messages.
@@ -264,11 +295,7 @@ pub struct Dispatcher {
 impl Dispatcher {
     /// Create a new [DispatcherBuilder].
     pub fn builder() -> DispatcherBuilder {
-        DispatcherBuilder {
-            handlers: HashMap::new(),
-            fallback: None,
-            config: Rc::new(Config::new()),
-        }
+        DispatcherBuilder::default()
     }
 
     /// Get dispatcher config.
@@ -358,11 +385,18 @@ impl Dispatcher {
         let tx = handle.outgoing();
         let rx = handle.incoming();
         let sender = tx.clone();
-        let (handle_r, handle_w) = (handle.clone(), handle);
+        let (handle_r, handle_w) = (handle.clone(), handle.clone());
         let dispatcher = self;
 
         (
             async move {
+                if let Some(welcome) = &dispatcher.inner.read().await.welcome {
+                    _ = handle
+                        .outgoing()
+                        .send_raw(Outgoing::Message(welcome.clone()));
+                }
+                drop(handle);
+
                 let ex = LocalExecutor::new();
                 let read_incoming = ex.spawn(async move {
                     if let Err(err) = read_incoming.await {
@@ -1055,7 +1089,7 @@ mod tests {
             })
             .unwrap();
 
-            assert_matches!(
+            assert_eq!(
                 rx.pop_front().timeout(Duration::from_millis(50)).await,
                 Timeout::Value(45)
             );
@@ -1066,7 +1100,7 @@ mod tests {
             })
             .unwrap();
 
-            assert_matches!(
+            assert_eq!(
                 rx.pop_front().timeout(Duration::from_millis(50)).await,
                 Timeout::Value(576)
             );
@@ -1129,7 +1163,7 @@ mod tests {
             })
             .unwrap();
 
-            assert_matches!(
+            assert_eq!(
                 rx.pop_front().timeout(Duration::from_millis(50)).await,
                 Timeout::Value(32)
             );
@@ -1140,7 +1174,7 @@ mod tests {
             })
             .unwrap();
 
-            assert_matches!(
+            assert_eq!(
                 rx.pop_front().timeout(Duration::from_millis(50)).await,
                 Timeout::Value(32)
             );
@@ -1151,10 +1185,49 @@ mod tests {
             })
             .unwrap();
 
-            assert_matches!(
+            assert_eq!(
                 rx.pop_front().timeout(Duration::from_millis(50)).await,
                 Timeout::Value(576)
             );
+        }))
+    }
+
+    #[test]
+    pub fn welcome_message() {
+        init_log();
+
+        let dir = Tempdir::new();
+        let path = dir.join("listener.sock");
+
+        let (listen, _) = Dispatcher::builder()
+            .welcome_serialized(Message {
+                key: b"hello",
+                body: "welcome",
+            })
+            .unwrap()
+            .finish()
+            .listen_at(&path);
+
+        let (tx, rx) = SharedDeque::pair();
+        let (conn, _) = Dispatcher::builder()
+            .handler(|r| {
+                r.static_key(b"hello")
+                    .deserialize_message::<String>()
+                    .handler(async move |message| {
+                        tx.push_back(message);
+                    })
+            })
+            .finish()
+            .connect_to(&path);
+
+        let ex = LocalExecutor::new();
+        let _listen = ex.spawn(listen);
+        let _conn = ex.spawn(conn);
+        block_on(ex.run(async {
+            assert_eq!(
+                rx.pop_front().timeout(Duration::from_millis(50)).await,
+                Timeout::Value(String::from("welcome")),
+            )
         }))
     }
 }

@@ -11,7 +11,7 @@ pub mod error {
 
     pub use crate::{
         dispatcher::{ConnectError, DispatchError, ListenError, MissingHandlerError},
-        sender::SendError,
+        sender::{SendError, SerializeMessageError},
         util::{KeyExtractionError, KeySizeError},
     };
 }

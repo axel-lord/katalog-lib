@@ -1,6 +1,6 @@
 //! [Sender] impl
 
-use ::bytes::BufMut;
+use ::bytes::{BufMut, Bytes};
 use ::katalog_lib_label::Label;
 use ::serde::Serialize;
 
@@ -9,11 +9,15 @@ use crate::{
     util::{self, KeySizeError},
 };
 
-/// Sender used to send messages on a channel.
-#[derive(Debug, Clone)]
-pub struct Sender {
-    /// Inner sender.
-    tx: OutgoingSender,
+/// A [Message] could not be serialized.
+#[derive(Debug, ::thiserror::Error)]
+pub enum SerializeMessageError {
+    /// Key was too large.
+    #[error(transparent)]
+    KeySize(#[from] KeySizeError),
+    /// Message could not be serialized.
+    #[error("could not serialize message\n{0}")]
+    Serialize(#[from] ::rmp_serde::encode::Error),
 }
 
 /// A key-body message pair.
@@ -52,10 +56,36 @@ impl<'a, T: ?Sized> Message<'a, T> {
             body,
         }
     }
+
+    /// Get a full message by serializing the body.
+    pub(crate) fn serialized(self) -> Result<Bytes, SerializeMessageError>
+    where
+        T: Serialize,
+    {
+        let Message { key, body } = self;
+        let msg = util::message_with_key(key)?.writer();
+        let mut ser = ::rmp_serde::Serializer::new(msg);
+        body.serialize(&mut ser)?;
+        let msg = ser.into_inner().into_inner();
+
+        Ok(msg.into())
+    }
+
+    /// Get a full message by combining the message and key.
+    pub(crate) fn concat(self) -> Result<Bytes, KeySizeError>
+    where
+        T: AsRef<[u8]>,
+    {
+        let Message { key, body } = self;
+        let mut msg = util::message_with_key(key)?;
+        msg.extend_from_slice(body.as_ref());
+
+        Ok(msg.into())
+    }
 }
 
-impl<T> Copy for Message<'_, T> {}
-impl<T> Clone for Message<'_, T> {
+impl<T: ?Sized> Copy for Message<'_, T> {}
+impl<T: ?Sized> Clone for Message<'_, T> {
     fn clone(&self) -> Self {
         *self
     }
@@ -67,12 +97,28 @@ pub enum SendError<'a, T: ?Sized> {
     /// Key was too large.
     #[error(transparent)]
     KeySize(#[from] KeySizeError),
-    /// No receiver was available.
-    #[error("no receiver available for message")]
-    Disconnected(Message<'a, T>),
     /// Message could not be serialized.
     #[error("could not serialize message\n{0}")]
     Serialize(#[from] ::rmp_serde::encode::Error),
+    /// No receiver was available.
+    #[error("no receiver available for message")]
+    Disconnected(Message<'a, T>),
+}
+
+impl<'a, T: ?Sized> From<SerializeMessageError> for SendError<'a, T> {
+    fn from(value: SerializeMessageError) -> Self {
+        match value {
+            SerializeMessageError::KeySize(err) => SendError::KeySize(err),
+            SerializeMessageError::Serialize(err) => SendError::Serialize(err),
+        }
+    }
+}
+
+/// Sender used to send messages on a channel.
+#[derive(Debug, Clone)]
+pub struct Sender {
+    /// Inner sender.
+    tx: OutgoingSender,
 }
 
 impl Sender {
@@ -86,13 +132,9 @@ impl Sender {
     /// # Errors
     /// If the message is malformed, or the channel has been closed.
     pub fn send<'a>(&self, message: Message<'a, [u8]>) -> Result<(), SendError<'a, [u8]>> {
-        let Message { key, body } = message;
-        let mut msg = util::message_with_key(key)?;
-        msg.extend_from_slice(body);
-
         self.tx
-            .send(msg.into())
-            .map_err(|_| SendError::Disconnected(message))
+            .send(message.concat()?)
+            .map_err(move |_| SendError::Disconnected(message))
     }
 
     /// Send a serialized message through the ipc channel.
@@ -103,14 +145,8 @@ impl Sender {
     where
         T: Serialize,
     {
-        let Message { key, body } = message;
-        let msg = util::message_with_key(key)?.writer();
-        let mut ser = ::rmp_serde::Serializer::new(msg);
-        body.serialize(&mut ser)?;
-        let msg = ser.into_inner().into_inner();
-
         self.tx
-            .send(msg.into())
+            .send(message.serialized()?)
             .map_err(|_| SendError::Disconnected(message))
     }
 }
