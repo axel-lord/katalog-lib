@@ -997,4 +997,164 @@ mod tests {
             );
         }))
     }
+
+    #[test]
+    fn with_response() {
+        init_log();
+
+        let dir = Tempdir::new();
+        let path = dir.join("listener.sock");
+
+        let (listen, _) = Dispatcher::builder()
+            .handler(|r| {
+                r.static_key(b"*")
+                    .deserialize_message::<[u64; 2]>()
+                    .expects_response()
+                    .handler(async |[a, b], tx| {
+                        _ = tx.send_serialized(Message {
+                            key: b"=",
+                            body: &(a * b),
+                        });
+                    })
+                    .static_key(b"+")
+                    .deserialize_message::<[u64; 2]>()
+                    .expects_response()
+                    .handler(async |[a, b], tx| {
+                        _ = tx.send_serialized(Message {
+                            key: b"=",
+                            body: &(a + b),
+                        })
+                    })
+            })
+            .finish()
+            .listen_at(&path);
+
+        let (queue, rx) = SharedDeque::pair();
+        let (conn, tx) = Dispatcher::builder()
+            .handler(|r| {
+                r.static_key(b"=")
+                    .deserialize_message()
+                    .handler(async move |value: u64| {
+                        queue.push_back(value);
+                    })
+            })
+            .finish()
+            .connect_to(&path);
+
+        let ex = LocalExecutor::new();
+
+        let _listen = ex.spawn(listen);
+        let _conn = ex.spawn(conn);
+
+        block_on(ex.run(async {
+            Timer::after(Duration::from_millis(50)).await;
+
+            tx.send_serialized(Message {
+                key: b"*",
+                body: &[15, 3],
+            })
+            .unwrap();
+
+            assert_matches!(
+                rx.pop_front().timeout(Duration::from_millis(50)).await,
+                Timeout::Value(45)
+            );
+
+            tx.send_serialized(Message {
+                key: b"+",
+                body: &[512, 64],
+            })
+            .unwrap();
+
+            assert_matches!(
+                rx.pop_front().timeout(Duration::from_millis(50)).await,
+                Timeout::Value(576)
+            );
+        }))
+    }
+
+    #[test]
+    fn back_and_forth() {
+        init_log();
+
+        let dir = Tempdir::new();
+        let path = dir.join("listener.sock");
+
+        let (listen, _) = Dispatcher::builder()
+            .handler(|r| {
+                r.static_key(b"+")
+                    .deserialize_message::<[u64; 2]>()
+                    .expects_response()
+                    .handler(async |[a, b], tx| {
+                        _ = tx.send_serialized(Message {
+                            key: b"=",
+                            body: &(a + b),
+                        })
+                    })
+            })
+            .finish()
+            .listen_at(&path);
+
+        let (queue, rx) = SharedDeque::pair();
+        let (conn, tx) = Dispatcher::builder()
+            .handler(|r| {
+                r.static_key(b"=")
+                    .deserialize_message()
+                    .expects_response()
+                    .handler(async move |value: u64, tx| {
+                        if value < 32 {
+                            _ = tx.send_serialized(Message {
+                                key: b"+",
+                                body: &[value, 1],
+                            });
+                        } else {
+                            queue.push_back(value);
+                        }
+                    })
+            })
+            .finish()
+            .connect_to(&path);
+
+        let ex = LocalExecutor::new();
+
+        let _listen = ex.spawn(listen);
+        let _conn = ex.spawn(conn);
+
+        block_on(ex.run(async {
+            Timer::after(Duration::from_millis(50)).await;
+
+            tx.send_serialized(Message {
+                key: b"+",
+                body: &[0, 1],
+            })
+            .unwrap();
+
+            assert_matches!(
+                rx.pop_front().timeout(Duration::from_millis(50)).await,
+                Timeout::Value(32)
+            );
+
+            tx.send_serialized(Message {
+                key: b"+",
+                body: &[15, 3],
+            })
+            .unwrap();
+
+            assert_matches!(
+                rx.pop_front().timeout(Duration::from_millis(50)).await,
+                Timeout::Value(32)
+            );
+
+            tx.send_serialized(Message {
+                key: b"+",
+                body: &[512, 64],
+            })
+            .unwrap();
+
+            assert_matches!(
+                rx.pop_front().timeout(Duration::from_millis(50)).await,
+                Timeout::Value(576)
+            );
+        }))
+    }
 }
