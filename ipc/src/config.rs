@@ -24,6 +24,12 @@ pub struct Config {
     pub max_received_size: MessageSize,
     /// Max sent message size in bytes.
     pub max_sent_size: MessageSize,
+    /// How many attempts will be made to connect to a listener.
+    pub connection_attempts: u32,
+    /// Base delay between connection attempts, will be multiplied by the attempt count.
+    pub connection_attempt_delay: Duration,
+    /// Wait time between checks of file link count.
+    pub nlink_check_sleep: Duration,
 }
 
 impl Config {
@@ -37,6 +43,9 @@ impl Config {
             read_timeout: Duration::from_secs(150),
             max_received_size: 4_294_967_295,
             max_sent_size: 4_294_967_295,
+            connection_attempts: 7,
+            connection_attempt_delay: Duration::from_millis(30),
+            nlink_check_sleep: Duration::from_millis(150),
         }
     }
 }
