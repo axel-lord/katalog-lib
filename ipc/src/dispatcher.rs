@@ -305,6 +305,13 @@ impl Dispatcher {
         DispatcherBuilder::default()
     }
 
+    /// Create a dispatcher which accepts any message, but does noting with them.
+    pub fn catch_all() -> Dispatcher {
+        DispatcherBuilder::default()
+            .handler(|r| r.fallback().handler(async |_| {}))
+            .finish()
+    }
+
     /// Get dispatcher config.
     pub(crate) fn config(&self) -> Rc<Config> {
         Rc::clone(&self.inner.config)
