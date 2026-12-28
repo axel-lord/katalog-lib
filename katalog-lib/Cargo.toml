@@ -6,7 +6,7 @@ license.workspace = true
 version.workspace = true
 
 [features]
-default = ["ipc", "label", "unsync", "timeout"]
+default = ["ipc", "label", "unsync", "timeout", "serde"]
 serde = ["katalog-lib-ipc?/serde", "katalog-lib-timeout?/serde"]
 ipc = ["dep:katalog-lib-ipc"]
 label = ["dep:katalog-lib-label", "katalog-lib-ipc?/label"]

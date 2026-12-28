@@ -360,7 +360,6 @@ pub(crate) struct Channel<FR, FW> {
     pub handle: Handle,
 }
 
-impl<FR, FW> Channel<FR, FW> {}
 /// Create a new channel.
 pub fn new_channel(
     stream: UnixStream,
