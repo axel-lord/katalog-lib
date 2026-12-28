@@ -10,19 +10,19 @@ use crate::{Message, channel::OutgoingSender, util::KeySizeError};
 
 /// Error which may occurr when sending byte messages.
 #[derive(Debug, ::thiserror::Error)]
-pub enum SendError<'a, T: ?Sized> {
+pub enum SendError<K, T> {
     /// Key was too large.
     #[error(transparent)]
     KeySize(#[from] KeySizeError),
     /// No receiver was available.
     #[error("no receiver available for message")]
-    Disconnected(Message<'a, T>),
+    Disconnected(Message<K, T>),
 }
 
 #[cfg(feature = "serde")]
 /// Error which may occurr when sending serialized messages.
 #[derive(Debug, ::thiserror::Error)]
-pub enum SendSerializedError<'a, T: ?Sized> {
+pub enum SendSerializedError<K, T> {
     /// Key was too large.
     #[error(transparent)]
     KeySize(#[from] KeySizeError),
@@ -31,11 +31,11 @@ pub enum SendSerializedError<'a, T: ?Sized> {
     Serialize(#[from] ::rmp_serde::encode::Error),
     /// No receiver was available.
     #[error("no receiver available for message")]
-    Disconnected(Message<'a, T>),
+    Disconnected(Message<K, T>),
 }
 
 #[cfg(feature = "serde")]
-impl<'a, T: ?Sized> From<SerializeMessageError> for SendSerializedError<'a, T> {
+impl<K, T> From<SerializeMessageError> for SendSerializedError<K, T> {
     fn from(value: SerializeMessageError) -> Self {
         match value {
             SerializeMessageError::KeySize(err) => SendSerializedError::KeySize(err),
@@ -61,10 +61,14 @@ impl Sender {
     ///
     /// # Errors
     /// If the message is malformed, or the channel has been closed.
-    pub fn send<'a>(&self, message: Message<'a, [u8]>) -> Result<(), SendError<'a, [u8]>> {
+    pub fn send<K, T>(&self, message: Message<K, T>) -> Result<(), SendError<K, T>>
+    where
+        K: AsRef<[u8]>,
+        T: AsRef<[u8]>,
+    {
         self.tx
             .send(message.concat()?)
-            .map_err(move |_| SendError::Disconnected(message))
+            .map_err(|_| SendError::Disconnected(message))
     }
 
     #[cfg(feature = "serde")]
@@ -72,11 +76,12 @@ impl Sender {
     ///
     /// # Errors
     /// If the message is malformed, or the channel has been closed.
-    pub fn send_serialized<'a, T>(
+    pub fn send_serialized<K, T>(
         &self,
-        message: Message<'a, T>,
-    ) -> Result<(), SendSerializedError<'a, T>>
+        message: Message<K, T>,
+    ) -> Result<(), SendSerializedError<K, T>>
     where
+        K: AsRef<[u8]>,
         T: Serialize,
     {
         self.tx

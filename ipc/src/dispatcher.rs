@@ -258,7 +258,11 @@ impl DispatcherBuilder {
     ///
     /// # Errors
     /// If the key of the message is too large.
-    pub fn welcome(mut self, message: Message<'_, [u8]>) -> Result<Self, KeySizeError> {
+    pub fn welcome<K, T>(mut self, message: Message<K, T>) -> Result<Self, KeySizeError>
+    where
+        K: AsRef<[u8]>,
+        T: AsRef<[u8]>,
+    {
         self.welcome = Some(message.concat()?);
         Ok(self)
     }
@@ -270,12 +274,13 @@ impl DispatcherBuilder {
     ///
     /// # Errors
     /// If the message can't be deserialized, or if the key is too large.
-    pub fn welcome_serialized<T>(
+    pub fn welcome_serialized<K, T>(
         mut self,
-        message: Message<'_, T>,
+        message: Message<K, T>,
     ) -> Result<Self, SerializeMessageError>
     where
-        T: ?Sized + Serialize,
+        K: AsRef<[u8]>,
+        T: Serialize,
     {
         self.welcome = Some(message.serialized()?);
         Ok(self)
