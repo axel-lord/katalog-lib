@@ -31,7 +31,6 @@ pub use crate::{
     message::Message,
     oneshot::oneshot,
     sender::Sender,
-    util::{KeySize, MessageSize},
 };
 
 #[cfg(feature = "serde")]

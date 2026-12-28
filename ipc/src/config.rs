@@ -3,7 +3,7 @@
 
 use ::core::time::Duration;
 
-use crate::MessageSize;
+use crate::util::MessageSize;
 
 /// Ipc configuration, contains message size limits, timeouts, and interrupt periods.
 #[derive(Debug, Clone)]
