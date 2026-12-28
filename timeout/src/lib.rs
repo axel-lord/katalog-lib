@@ -66,6 +66,131 @@ impl<T> Timeout<T> {
     }
 }
 
+#[cfg(feature = "serde")]
+impl<T> ::serde::Serialize for Timeout<T>
+where
+    T: ::serde::Serialize,
+{
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: ::serde::Serializer,
+    {
+        match self {
+            Timeout::Timeout => serializer.serialize_unit_variant("Timeout", 0, "Timeout"),
+            Timeout::Value(value) => {
+                serializer.serialize_newtype_variant("Timeout", 1, "Value", value)
+            }
+        }
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de, T> ::serde::Deserialize<'de> for Timeout<T>
+where
+    T: ::serde::Deserialize<'de>,
+{
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: ::serde::Deserializer<'de>,
+    {
+        use ::core::marker::PhantomData;
+
+        const VARIANTS: &[&str] = &["Timeout", "Value"];
+        enum Discr {
+            Timeout,
+            Value,
+        }
+
+        struct DiscrVisitor;
+        impl<'de> ::serde::de::Visitor<'de> for DiscrVisitor {
+            type Value = Discr;
+            fn expecting(&self, formatter: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                formatter.write_str("variant identifier")
+            }
+
+            fn visit_u64<E>(self, v: u64) -> Result<Self::Value, E>
+            where
+                E: ::serde::de::Error,
+            {
+                match v {
+                    0 => Ok(Discr::Timeout),
+                    1 => Ok(Discr::Value),
+                    _ => Err(::serde::de::Error::invalid_value(
+                        ::serde::de::Unexpected::Unsigned(v),
+                        &"variant index 0 <= i < 2",
+                    )),
+                }
+            }
+
+            fn visit_str<E>(self, v: &str) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match v {
+                    "Timeout" => Ok(Discr::Timeout),
+                    "Value" => Ok(Discr::Value),
+                    _ => Err(::serde::de::Error::unknown_variant(v, VARIANTS)),
+                }
+            }
+
+            fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                match v {
+                    b"Timeout" => Ok(Discr::Timeout),
+                    b"Value" => Ok(Discr::Value),
+                    _ => Err(::serde::de::Error::unknown_variant(
+                        &String::from_utf8_lossy(v),
+                        VARIANTS,
+                    )),
+                }
+            }
+        }
+
+        impl<'de> ::serde::Deserialize<'de> for Discr {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: ::serde::Deserializer<'de>,
+            {
+                deserializer.deserialize_identifier(DiscrVisitor)
+            }
+        }
+
+        struct Visitor<'de, T> {
+            _p: PhantomData<(Timeout<T>, &'de ())>,
+        }
+
+        impl<'de, T> ::serde::de::Visitor<'de> for Visitor<'de, T>
+        where
+            T: ::serde::Deserialize<'de>,
+        {
+            type Value = Timeout<T>;
+            fn expecting(&self, formatter: &mut ::core::fmt::Formatter) -> ::core::fmt::Result {
+                formatter.write_str("enum Timeout")
+            }
+
+            fn visit_enum<A>(self, data: A) -> Result<Self::Value, A::Error>
+            where
+                A: ::serde::de::EnumAccess<'de>,
+            {
+                match data.variant()? {
+                    (Discr::Timeout, v) => {
+                        ::serde::de::VariantAccess::unit_variant(v)?;
+                        Ok(Timeout::Timeout)
+                    }
+                    (Discr::Value, v) => {
+                        let v = ::serde::de::VariantAccess::newtype_variant(v)?;
+                        Ok(Timeout::Value(v))
+                    }
+                }
+            }
+        }
+
+        deserializer.deserialize_enum("Timeout", VARIANTS, Visitor { _p: PhantomData })
+    }
+}
+
 impl<T> From<Timeout<T>> for Option<T> {
     fn from(value: Timeout<T>) -> Self {
         value.value()

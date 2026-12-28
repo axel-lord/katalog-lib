@@ -18,8 +18,10 @@ use ::futures_lite::FutureExt;
 use ::katalog_lib_timeout::{Timeout, TimeoutExt};
 use ::katalog_lib_unsync::SharedDeque;
 use ::log::trace;
-use ::serde::Serialize;
 use ::uuid::Uuid;
+
+#[cfg(feature = "serde")]
+use ::serde::Serialize;
 
 use crate::{
     Config, Message, Sender,
@@ -28,9 +30,11 @@ use crate::{
         handler_fn::{BoundHandlerFn, HandlerFn},
         register::InitialRegister,
     },
-    error::SerializeMessageError,
     util::{KeyExtractionError, KeySizeError, extract_key_message},
 };
+
+#[cfg(feature = "serde")]
+use crate::error::SerializeMessageError;
 
 mod handler_fn;
 pub(crate) mod register;
@@ -259,6 +263,7 @@ impl DispatcherBuilder {
         Ok(self)
     }
 
+    #[cfg(feature = "serde")]
     /// Set a welcome message.
     ///
     /// The message is serialized.
@@ -578,12 +583,18 @@ impl Dispatcher {
 
 #[cfg(test)]
 mod tests {
-    use ::core::{assert_matches, cell::Cell, panic};
+    #[cfg(feature = "serde")]
+    use ::core::cell::Cell;
+
+    use ::core::assert_matches;
 
     use ::async_io::block_on;
     use ::katalog_lib_test_help::{Tempdir, init_log};
+
+    #[cfg(feature = "serde")]
     use ::pretty_assertions::assert_eq;
 
+    #[cfg(feature = "serde")]
     use crate::Message;
 
     use super::*;
@@ -687,6 +698,7 @@ mod tests {
         }))
     }
 
+    #[cfg(feature = "serde")]
     #[test]
     fn send_receive() {
         const KEY1: &str = "key-1";
@@ -761,6 +773,7 @@ mod tests {
         assert_eq!((recv_1.get(), recv_2.get()), (true, true));
     }
 
+    #[cfg(feature = "serde")]
     #[test]
     fn connect_and_disconnect() {
         init_log();
@@ -807,6 +820,7 @@ mod tests {
         }))
     }
 
+    #[cfg(feature = "serde")]
     #[test]
     fn connect_and_remove() {
         init_log();
@@ -896,6 +910,7 @@ mod tests {
         }))
     }
 
+    #[cfg(feature = "serde")]
     #[test]
     fn reconnect() {
         init_log();
@@ -987,6 +1002,7 @@ mod tests {
         }))
     }
 
+    #[cfg(feature = "serde")]
     #[test]
     fn with_response() {
         init_log();
@@ -1062,6 +1078,7 @@ mod tests {
         }))
     }
 
+    #[cfg(feature = "serde")]
     #[test]
     fn back_and_forth() {
         init_log();
@@ -1147,6 +1164,7 @@ mod tests {
         }))
     }
 
+    #[cfg(feature = "serde")]
     #[test]
     pub fn welcome_message() {
         init_log();
