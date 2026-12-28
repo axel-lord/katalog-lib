@@ -3,6 +3,7 @@
 mod channel;
 mod config;
 mod dispatcher;
+mod message;
 mod sender;
 mod util;
 
@@ -16,12 +17,13 @@ pub mod error {
     };
 
     #[cfg(feature = "serde")]
-    pub use crate::sender::{SendSerializedError, SerializeMessageError};
+    pub use crate::{message::SerializeMessageError, sender::SendSerializedError};
 }
 
 pub use crate::{
     config::Config,
     dispatcher::{Dispatcher, DispatcherBuilder, register::Register},
-    sender::{Message, Sender},
+    message::Message,
+    sender::Sender,
     util::{KeySize, MessageSize},
 };
