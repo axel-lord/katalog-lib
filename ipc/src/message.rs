@@ -2,12 +2,6 @@
 
 use ::bytes::Bytes;
 
-#[cfg(all(feature = "serde", feature = "label"))]
-use ::katalog_lib_label::Label;
-
-#[cfg(feature = "serde")]
-use ::serde::Serialize;
-
 use crate::util::{self, KeySizeError};
 
 #[cfg(feature = "serde")]
@@ -37,7 +31,7 @@ impl<'a, T> Message<&'a [u8], T> {
     /// the label as key.
     pub const fn with_label<L>(body: T) -> Self
     where
-        L: Label<&'a [u8], Target = T>,
+        L: ::katalog_lib_label::Label<&'a [u8], Target = T>,
     {
         Self {
             key: L::LABEL,
@@ -53,7 +47,7 @@ impl<'a, T> Message<&'a [u8], T> {
     /// [str] labels.
     pub const fn with_str_label<L>(body: T) -> Self
     where
-        L: Label<&'a str, Target = T>,
+        L: ::katalog_lib_label::Label<&'a str, Target = T>,
     {
         Self {
             key: L::LABEL.as_bytes(),
@@ -81,7 +75,7 @@ impl<K, T> Message<K, T> {
     pub(crate) fn serialized(&self) -> Result<Bytes, SerializeMessageError>
     where
         K: AsRef<[u8]>,
-        T: Serialize,
+        T: ::serde::Serialize,
     {
         use ::bytes::BufMut;
 

@@ -1,11 +1,5 @@
 //! [Sender] impl
 
-#[cfg(feature = "serde")]
-use ::serde::Serialize;
-
-#[cfg(feature = "serde")]
-use crate::error::SerializeMessageError;
-
 use crate::{Message, channel::OutgoingSender, util::KeySizeError};
 
 /// Error which may occurr when sending byte messages.
@@ -35,11 +29,13 @@ pub enum SendSerializedError<K, T> {
 }
 
 #[cfg(feature = "serde")]
-impl<K, T> From<SerializeMessageError> for SendSerializedError<K, T> {
-    fn from(value: SerializeMessageError) -> Self {
+impl<K, T> From<crate::error::SerializeMessageError> for SendSerializedError<K, T> {
+    fn from(value: crate::error::SerializeMessageError) -> Self {
         match value {
-            SerializeMessageError::KeySize(err) => SendSerializedError::KeySize(err),
-            SerializeMessageError::Serialize(err) => SendSerializedError::Serialize(err),
+            crate::error::SerializeMessageError::KeySize(err) => SendSerializedError::KeySize(err),
+            crate::error::SerializeMessageError::Serialize(err) => {
+                SendSerializedError::Serialize(err)
+            }
         }
     }
 }
@@ -82,7 +78,7 @@ impl Sender {
     ) -> Result<(), SendSerializedError<K, T>>
     where
         K: AsRef<[u8]>,
-        T: Serialize,
+        T: ::serde::Serialize,
     {
         self.tx
             .send(message.serialized()?)

@@ -8,9 +8,6 @@ use ::std::rc::Rc;
 
 use ::bytes::Bytes;
 
-#[cfg(all(feature = "serde", feature = "label"))]
-use ::katalog_lib_label::Label;
-
 use crate::{DispatcherBuilder, Sender, dispatcher::handler_fn::HandlerFn};
 
 use self::private::*;
@@ -219,7 +216,7 @@ impl<'d, H> Register<'d, HasNoKey, ForwardBytes, H> {
     /// Set key from label and message type to deserialize to label target.
     pub fn label<L>(self) -> Register<'d, HasKey, Deserialize<L::Target>, H>
     where
-        L: Label<&'static [u8]>,
+        L: ::katalog_lib_label::Label<&'static [u8]>,
         L::Target: for<'de> ::serde::Deserialize<'de>,
     {
         self.static_key(L::LABEL).message_()
@@ -228,7 +225,7 @@ impl<'d, H> Register<'d, HasNoKey, ForwardBytes, H> {
     /// Set key from label and message type to deserialize to label target.
     pub fn str_label<L>(self) -> Register<'d, HasKey, Deserialize<L::Target>, H>
     where
-        L: Label<&'static str>,
+        L: ::katalog_lib_label::Label<&'static str>,
         L::Target: for<'de> ::serde::Deserialize<'de>,
     {
         self.static_key(L::LABEL.as_bytes()).message_()

@@ -20,9 +20,6 @@ use ::katalog_lib_unsync::SharedDeque;
 use ::log::trace;
 use ::uuid::Uuid;
 
-#[cfg(feature = "serde")]
-use ::serde::Serialize;
-
 use crate::{
     Config, Message, Sender,
     channel::{Channel, Outgoing, OutgoingSender, new_channel},
@@ -280,7 +277,7 @@ impl DispatcherBuilder {
     ) -> Result<Self, SerializeMessageError>
     where
         K: AsRef<[u8]>,
-        T: Serialize,
+        T: ::serde::Serialize,
     {
         self.welcome = Some(message.serialized()?);
         Ok(self)
