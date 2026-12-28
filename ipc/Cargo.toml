@@ -5,19 +5,26 @@ authors.workspace = true
 license.workspace = true
 version.workspace = true
 
+[features]
+# Enable functionality related to serialization/deserialization
+serde = ["dep:serde", "dep:rmp-serde"]
+# Enable label functionality, does nothing without `serde` feature.
+label = ["dep:katalog-lib-label"]
+default = ["serde", "label"]
+
 [dependencies]
 async-executor.workspace = true
 async-io.workspace = true
 async-net = { workspace = true }
 bytes = { workspace = true }
 futures-lite = { workspace = true }
-katalog-lib-label = { workspace = true }
+katalog-lib-label = { workspace = true, optional = true }
 katalog-lib-timeout = { workspace = true }
 katalog-lib-unsync = { workspace = true }
 libc = { workspace = true }
 log = { workspace = true }
-rmp-serde = { workspace = true }
-serde = { workspace = true }
+rmp-serde = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
 thiserror = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 

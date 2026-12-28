@@ -7,6 +7,8 @@ use ::core::{fmt::Debug, marker::PhantomData};
 use ::std::rc::Rc;
 
 use ::bytes::Bytes;
+
+#[cfg(all(feature = "serde", feature = "label"))]
 use ::katalog_lib_label::Label;
 
 use crate::{DispatcherBuilder, Sender, dispatcher::handler_fn::HandlerFn};
@@ -78,6 +80,7 @@ pub(crate) mod private {
         pub(crate) key: Option<Bytes>,
     }
 
+    #[cfg(feature = "serde")]
     /// Create the message by deserializing the bytes.
     #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct Deserialize<T> {
@@ -85,6 +88,7 @@ pub(crate) mod private {
         _p: (PhantomData<fn() -> T>, !),
     }
 
+    #[cfg(feature = "serde")]
     impl<T> Message for Deserialize<T>
     where
         T: for<'de> ::serde::Deserialize<'de>,
@@ -177,6 +181,7 @@ impl<'d, K, M, H> Register<'d, K, M, H> {
         }
     }
 
+    #[cfg(feature = "serde")]
     /// Change message of key.
     fn message_<T>(self) -> Register<'d, K, T, H> {
         let Self { disp, key, _p: _ } = self;
@@ -209,6 +214,7 @@ impl<'d> InitialRegister<'d> {
     }
 }
 
+#[cfg(all(feature = "serde", feature = "label"))]
 impl<'d, H> Register<'d, HasNoKey, ForwardBytes, H> {
     /// Set key from label and message type to deserialize to label target.
     pub fn label<L>(self) -> Register<'d, HasKey, Deserialize<L::Target>, H>
@@ -246,6 +252,7 @@ impl<'d, M, H> Register<'d, HasNoKey, M, H> {
     }
 }
 
+#[cfg(feature = "serde")]
 impl<'d, K, H> Register<'d, K, ForwardBytes, H> {
     /// Deserialize bytes to get message.
     pub fn deserialize_message<T>(self) -> Register<'d, K, Deserialize<T>, H>

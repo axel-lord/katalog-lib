@@ -1,7 +1,14 @@
 //! [Sender] impl
 
-use ::bytes::{BufMut, Bytes};
+use ::bytes::Bytes;
+
+#[cfg(feature = "serde")]
+use ::bytes::BufMut;
+
+#[cfg(all(feature = "serde", feature = "label"))]
 use ::katalog_lib_label::Label;
+
+#[cfg(feature = "serde")]
 use ::serde::Serialize;
 
 use crate::{
@@ -9,6 +16,7 @@ use crate::{
     util::{self, KeySizeError},
 };
 
+#[cfg(feature = "serde")]
 /// A [Message] could not be serialized.
 #[derive(Debug, ::thiserror::Error)]
 pub enum SerializeMessageError {
@@ -30,6 +38,7 @@ pub struct Message<'a, T: ?Sized> {
 }
 
 impl<'a, T: ?Sized> Message<'a, T> {
+    #[cfg(all(feature = "serde", feature = "label"))]
     /// Create a message according to a label type, with
     /// the label as key.
     pub const fn with_label<L>(body: &'a T) -> Self
@@ -42,6 +51,7 @@ impl<'a, T: ?Sized> Message<'a, T> {
         }
     }
 
+    #[cfg(all(feature = "serde", feature = "label"))]
     /// Create a message according to a label type, with
     /// the label as key.
     ///
@@ -57,6 +67,7 @@ impl<'a, T: ?Sized> Message<'a, T> {
         }
     }
 
+    #[cfg(feature = "serde")]
     /// Get a full message by serializing the body.
     pub(crate) fn serialized(self) -> Result<Bytes, SerializeMessageError>
     where
@@ -91,9 +102,21 @@ impl<T: ?Sized> Clone for Message<'_, T> {
     }
 }
 
-/// Error which may occurr when sending messages.
+/// Error which may occurr when sending byte messages.
 #[derive(Debug, ::thiserror::Error)]
 pub enum SendError<'a, T: ?Sized> {
+    /// Key was too large.
+    #[error(transparent)]
+    KeySize(#[from] KeySizeError),
+    /// No receiver was available.
+    #[error("no receiver available for message")]
+    Disconnected(Message<'a, T>),
+}
+
+#[cfg(feature = "serde")]
+/// Error which may occurr when sending serialized messages.
+#[derive(Debug, ::thiserror::Error)]
+pub enum SendSerializedError<'a, T: ?Sized> {
     /// Key was too large.
     #[error(transparent)]
     KeySize(#[from] KeySizeError),
@@ -105,11 +128,12 @@ pub enum SendError<'a, T: ?Sized> {
     Disconnected(Message<'a, T>),
 }
 
-impl<'a, T: ?Sized> From<SerializeMessageError> for SendError<'a, T> {
+#[cfg(feature = "serde")]
+impl<'a, T: ?Sized> From<SerializeMessageError> for SendSerializedError<'a, T> {
     fn from(value: SerializeMessageError) -> Self {
         match value {
-            SerializeMessageError::KeySize(err) => SendError::KeySize(err),
-            SerializeMessageError::Serialize(err) => SendError::Serialize(err),
+            SerializeMessageError::KeySize(err) => SendSerializedError::KeySize(err),
+            SerializeMessageError::Serialize(err) => SendSerializedError::Serialize(err),
         }
     }
 }
@@ -137,16 +161,20 @@ impl Sender {
             .map_err(move |_| SendError::Disconnected(message))
     }
 
+    #[cfg(feature = "serde")]
     /// Send a serialized message through the ipc channel.
     ///
     /// # Errors
     /// If the message is malformed, or the channel has been closed.
-    pub fn send_serialized<'a, T>(&self, message: Message<'a, T>) -> Result<(), SendError<'a, T>>
+    pub fn send_serialized<'a, T>(
+        &self,
+        message: Message<'a, T>,
+    ) -> Result<(), SendSerializedError<'a, T>>
     where
         T: Serialize,
     {
         self.tx
             .send(message.serialized()?)
-            .map_err(|_| SendError::Disconnected(message))
+            .map_err(|_| SendSerializedError::Disconnected(message))
     }
 }

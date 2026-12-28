@@ -5,9 +5,14 @@ authors.workspace = true
 license.workspace = true
 version.workspace = true
 
+[features]
+serde = ["dep:serde"]
+default = []
+
 [dependencies]
 async-io = { workspace = true }
 pin-project-lite = { workspace = true }
+serde = { workspace = true, optional = true }
 
 [lints]
 workspace = true

@@ -11,9 +11,12 @@ pub mod error {
 
     pub use crate::{
         dispatcher::{ConnectError, DispatchError, ListenError, MissingHandlerError},
-        sender::{SendError, SerializeMessageError},
+        sender::SendError,
         util::{KeyExtractionError, KeySizeError},
     };
+
+    #[cfg(feature = "serde")]
+    pub use crate::sender::{SendSerializedError, SerializeMessageError};
 }
 
 pub use crate::{

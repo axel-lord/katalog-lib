@@ -5,11 +5,19 @@ authors.workspace = true
 license.workspace = true
 version.workspace = true
 
+[features]
+default = ["ipc", "label", "unsync", "timeout"]
+serde = ["katalog-lib-ipc?/serde", "katalog-lib-timeout?/serde"]
+ipc = ["dep:katalog-lib-ipc"]
+label = ["dep:katalog-lib-label", "katalog-lib-ipc?/label"]
+unsync = ["dep:katalog-lib-unsync"]
+timeout = ["dep:katalog-lib-timeout"]
+
 [dependencies]
-katalog-lib-ipc = { workspace = true }
-katalog-lib-label = { workspace = true }
-katalog-lib-timeout = { workspace = true }
-katalog-lib-unsync = { workspace = true }
+katalog-lib-ipc = { workspace = true, default-features = false, optional = true }
+katalog-lib-label = { workspace = true, optional = true }
+katalog-lib-timeout = { workspace = true, optional = true, default-features = false }
+katalog-lib-unsync = { workspace = true, optional = true }
 
 [lints]
 workspace = true
