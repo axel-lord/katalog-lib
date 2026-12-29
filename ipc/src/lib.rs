@@ -3,6 +3,7 @@
 mod channel;
 mod config;
 mod dispatcher;
+mod exchange;
 mod message;
 mod oneshot;
 mod sender;
@@ -13,6 +14,7 @@ pub mod error {
 
     pub use crate::{
         dispatcher::{ConnectError, DispatchError, ListenError, MissingHandlerError},
+        exchange::ExchangeError,
         oneshot::OneshotError,
         sender::SendError,
         util::{KeyExtractionError, KeySizeError},
@@ -25,6 +27,7 @@ pub mod error {
 pub use crate::{
     config::Config,
     dispatcher::{Dispatcher, DispatcherBuilder, register::Register},
+    exchange::exchange,
     message::Message,
     oneshot::oneshot,
     sender::Sender,
