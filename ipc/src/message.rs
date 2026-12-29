@@ -111,6 +111,16 @@ impl<K, T> Message<K, T> {
         Message { key: *key, body }
     }
 
+    /// Get a `by_ref` message where the body is a string reference, if it is valid utf-8.
+    pub fn by_ref_utf8(&self) -> Option<Message<&K, &str>>
+    where
+        T: AsRef<[u8]>,
+    {
+        let Self { key, body } = self;
+        let body = str::from_utf8(body.as_ref()).ok()?;
+        Some(Message { key, body })
+    }
+
     /// Get a message with a key and boyf of the `&[u8]` type.
     pub fn as_slices(&self) -> Message<&[u8], &[u8]>
     where
