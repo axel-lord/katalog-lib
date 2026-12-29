@@ -1,8 +1,10 @@
 //!  [Message] implementation.
 
+use ::core::fmt::{self, Debug};
+
 use ::bytes::Bytes;
 
-use crate::util::{self, KeySizeError};
+use crate::util::{self, KeySize, KeySizeError};
 
 #[cfg(feature = "serde")]
 /// A [Message] could not be serialized.
@@ -19,10 +21,44 @@ pub enum SerializeMessageError {
 /// A message that has been sealed and is ready to be sent.
 ///
 /// Cloning a sealed message is cheap.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct SealedMessage {
     /// Content of message.
     pub(crate) content: Bytes,
+}
+
+impl SealedMessage {
+    /// Get key-body pair of sealed message.
+    fn key_body(&self) -> (&[u8], &[u8]) {
+        let (key_size, r) = self
+            .content
+            .split_first_chunk()
+            .expect("message should contain a key size");
+        let key_size = KeySize::from_le_bytes(*key_size);
+        r.split_at(key_size.into())
+    }
+}
+
+impl Debug for SealedMessage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn fmt_bytes(bytes: &[u8]) -> impl fmt::Debug {
+            fmt::from_fn(|f| {
+                for chunk in bytes.utf8_chunks() {
+                    f.write_str(chunk.valid())?;
+
+                    if !chunk.invalid().is_empty() {
+                        f.write_str("\u{FFFD}")?;
+                    }
+                }
+                Ok(())
+            })
+        }
+        let (key, body) = self.key_body();
+        f.debug_struct("SealedMessage")
+            .field("key", &fmt_bytes(key))
+            .field("body", &fmt_bytes(body))
+            .finish()
+    }
 }
 
 /// A key-body message pair.
