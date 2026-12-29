@@ -1,0 +1,86 @@
+//! Ipc connection sending a signle message and waiting for a response.
+
+use ::std::{path::Path, rc::Rc};
+
+use ::async_executor::LocalExecutor;
+use ::async_net::unix::UnixStream;
+use ::bytes::Bytes;
+
+use crate::{
+    Message,
+    channel::{self, Channel},
+    error::KeySizeError,
+    message::SealedMessage,
+};
+
+/// Errors encountered performing an exchange.
+#[derive(Debug, ::thiserror::Error)]
+pub enum ExchangeError {
+    /// [UnixStream::connect] errored.
+    #[error("could not connect to listener\n{0}")]
+    Connect(::std::io::Error),
+    /// The key of the given message was too large.
+    #[error(transparent)]
+    KeySize(#[from] KeySizeError),
+    /// The message could not be sent.
+    #[error("could not send message")]
+    Send(SealedMessage),
+    /// No response was received before read channel was closed.
+    #[error("no response was received")]
+    NoResponse,
+}
+
+/// Send a single message to an ipc listener at the given path, then
+/// wait for a response with the given key.
+///
+/// # Errors
+/// See [ExchangeError].
+pub async fn exchange(
+    path: &Path,
+    message: SealedMessage,
+    response_key: &[u8],
+) -> Result<Message<Bytes, Bytes>, ExchangeError> {
+    let stream = UnixStream::connect(path)
+        .await
+        .map_err(ExchangeError::Connect)?;
+    let Channel {
+        read_incoming,
+        write_outgoing,
+        handle,
+    } = channel::new_channel(stream, Rc::default());
+
+    let ex = LocalExecutor::new();
+
+    let incoming = handle.incoming();
+    let outgoing = handle.outgoing();
+
+    if outgoing
+        .send_raw(channel::Outgoing::Message(message.content.clone()))
+        .is_err()
+    {
+        return Err(ExchangeError::Send(message));
+    }
+    _ = outgoing.kill_channel();
+
+    let _read_incoming = ex.spawn(read_incoming);
+    let _write_outgoing = ex.spawn(write_outgoing);
+
+    ex.run(async move {
+        loop {
+            let Some(msg) = incoming.recv().await else {
+                break Err(ExchangeError::NoResponse);
+            };
+            match crate::util::extract_key_message(msg.clone()) {
+                Ok((key, body)) => {
+                    if key == response_key {
+                        break Ok(Message { key, body });
+                    }
+                }
+                Err(err) => {
+                    ::log::error!("could not extract key and body from message\n{msg:?}\n{err}")
+                }
+            }
+        }
+    })
+    .await
+}

@@ -32,11 +32,7 @@ pub enum OneshotError {
 ///
 /// # Errors
 /// See [OneshotError].
-pub async fn oneshot<K, T>(path: &Path, message: SealedMessage) -> Result<(), OneshotError>
-where
-    K: AsRef<[u8]>,
-    T: AsRef<[u8]>,
-{
+pub async fn oneshot(path: &Path, message: SealedMessage) -> Result<(), OneshotError> {
     let stream = UnixStream::connect(path)
         .await
         .map_err(OneshotError::Connect)?;
