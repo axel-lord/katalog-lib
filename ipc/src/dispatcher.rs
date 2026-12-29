@@ -707,14 +707,15 @@ mod tests {
         let (listen_at, broadcast) = Dispatcher::builder()
             .handler(|r| {
                 r.static_key(KEY1.as_bytes())
-                    .deserialize_message()
-                    .handler(async move |message: String| {
-                        assert_eq!(message.as_str(), "Message From Connection");
+                    .handler(async move |message| {
+                        assert_eq!(
+                            message.deserialized_body::<&str>().unwrap(),
+                            "Message From Connection"
+                        );
                         recv.set(true);
                     })
                     .fallback()
-                    .expects_key()
-                    .handler(async |k, m| panic!("unknown message {k:?}: {m:?}"))
+                    .handler(async |m| panic!("unknown message {m:?}"))
             })
             .finish()
             .listen_at(&path);
@@ -723,14 +724,12 @@ mod tests {
         let (conn, send) = Dispatcher::builder()
             .handler(|r| {
                 r.static_key(KEY2.as_bytes())
-                    .deserialize_message()
-                    .handler(async move |message: u32| {
-                        assert_eq!(message, u32::MAX / 2);
+                    .handler(async move |message| {
+                        assert_eq!(message.deserialized_body::<u32>().unwrap(), u32::MAX / 2);
                         recv.set(true);
                     })
                     .fallback()
-                    .expects_key()
-                    .handler(async |k, m| panic!("unknown message {k:?}: {m:?}"))
+                    .handler(async |m| panic!("unknown message {m:?}"))
             })
             .finish()
             .connect_to(&path);
@@ -781,11 +780,9 @@ mod tests {
         let (rx, tx) = SharedDeque::pair();
         let dispatcher = Dispatcher::builder()
             .handler(|r| {
-                r.static_key(b"-")
-                    .deserialize_message()
-                    .handler(async move |message: String| {
-                        tx.push_back(message);
-                    })
+                r.static_key(b"-").handler(async move |message| {
+                    tx.push_back(message.deserialized_body::<String>().unwrap());
+                })
             })
             .finish();
 
@@ -828,11 +825,9 @@ mod tests {
         let (rx, tx) = SharedDeque::pair();
         let dispatcher = Dispatcher::builder()
             .handler(|r| {
-                r.static_key(b"-")
-                    .deserialize_message()
-                    .handler(async move |message: String| {
-                        tx.push_back(message);
-                    })
+                r.static_key(b"-").handler(async move |message| {
+                    tx.push_back(message.deserialized_body::<String>().unwrap());
+                })
             })
             .finish();
 
@@ -930,22 +925,18 @@ mod tests {
         let (rx, tx) = SharedDeque::pair();
         let dispatcher = Dispatcher::builder()
             .handler(|r| {
-                r.static_key(b"-")
-                    .deserialize_message()
-                    .handler(async move |message: String| {
-                        tx.push_back(message);
-                    })
+                r.static_key(b"-").handler(async move |message| {
+                    tx.push_back(message.deserialized_body::<String>().unwrap());
+                })
             })
             .finish();
 
         let (rx_new, tx) = SharedDeque::pair();
         let dispatcher_new = Dispatcher::builder()
             .handler(|r| {
-                r.static_key(b"-")
-                    .deserialize_message()
-                    .handler(async move |message: i32| {
-                        tx.push_back(message);
-                    })
+                r.static_key(b"-").handler(async move |message| {
+                    tx.push_back(message.deserialized_body::<i32>().unwrap());
+                })
             })
             .finish();
 
@@ -1012,9 +1003,9 @@ mod tests {
         let (listen, _) = Dispatcher::builder()
             .handler(|r| {
                 r.static_key(b"*")
-                    .deserialize_message::<[u64; 2]>()
                     .expects_response()
-                    .handler(async |[a, b], tx| {
+                    .handler(async |m, tx| {
+                        let [a, b] = m.deserialized_body::<[u64; 2]>().unwrap();
                         _ = tx.send(
                             Message {
                                 key: b"=",
@@ -1025,9 +1016,9 @@ mod tests {
                         );
                     })
                     .static_key(b"+")
-                    .deserialize_message::<[u64; 2]>()
                     .expects_response()
-                    .handler(async |[a, b], tx| {
+                    .handler(async |m, tx| {
+                        let [a, b] = m.deserialized_body::<[u64; 2]>().unwrap();
                         _ = tx.send(
                             Message {
                                 key: b"=",
@@ -1044,11 +1035,9 @@ mod tests {
         let (queue, rx) = SharedDeque::pair();
         let (conn, tx) = Dispatcher::builder()
             .handler(|r| {
-                r.static_key(b"=")
-                    .deserialize_message()
-                    .handler(async move |value: u64| {
-                        queue.push_back(value);
-                    })
+                r.static_key(b"=").handler(async move |value| {
+                    queue.push_back(value.deserialized_body::<u64>().unwrap());
+                })
             })
             .finish()
             .connect_to(&path);
@@ -1104,9 +1093,9 @@ mod tests {
         let (listen, _) = Dispatcher::builder()
             .handler(|r| {
                 r.static_key(b"+")
-                    .deserialize_message::<[u64; 2]>()
                     .expects_response()
-                    .handler(async |[a, b], tx| {
+                    .handler(async |m, tx| {
+                        let [a, b] = m.deserialized_body::<[u64; 2]>().unwrap();
                         _ = tx.send(
                             Message {
                                 key: b"=",
@@ -1124,9 +1113,9 @@ mod tests {
         let (conn, tx) = Dispatcher::builder()
             .handler(|r| {
                 r.static_key(b"=")
-                    .deserialize_message()
                     .expects_response()
-                    .handler(async move |value: u64, tx| {
+                    .handler(async move |value, tx| {
+                        let value = value.deserialized_body::<u64>().unwrap();
                         if value < 32 {
                             _ = tx.send(
                                 Message {
@@ -1222,11 +1211,9 @@ mod tests {
         let (tx, rx) = SharedDeque::pair();
         let (conn, _) = Dispatcher::builder()
             .handler(|r| {
-                r.static_key(b"hello")
-                    .deserialize_message::<String>()
-                    .handler(async move |message| {
-                        tx.push_back(message);
-                    })
+                r.static_key(b"hello").handler(async move |message| {
+                    tx.push_back(message.deserialized_body::<String>().unwrap());
+                })
             })
             .finish()
             .connect_to(&path);

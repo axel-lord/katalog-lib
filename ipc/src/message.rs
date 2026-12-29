@@ -185,6 +185,19 @@ impl<K, T> Message<K, T> {
             body,
         })
     }
+
+    #[cfg(feature = "serde")]
+    /// Deserialize the body of this message.
+    ///
+    /// # Errors
+    /// If the deserialization fails the error is forwarded.
+    pub fn deserialized_body<'t, V>(&'t self) -> Result<V, ::rmp_serde::decode::Error>
+    where
+        T: AsRef<[u8]>,
+        V: ::serde::Deserialize<'t>,
+    {
+        ::rmp_serde::from_slice(self.body.as_ref())
+    }
 }
 
 impl<'a, T> Message<&'a [u8], T> {
