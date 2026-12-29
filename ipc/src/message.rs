@@ -37,6 +37,13 @@ impl SealedMessage {
         let key_size = KeySize::from_le_bytes(*key_size);
         r.split_at(key_size.into())
     }
+
+    /// Get an [unsealed][Message] messag from this sealed message.
+    pub fn unsealed(&self) -> Message<Bytes, Bytes> {
+        let (key, body) = self.key_body();
+        let (key, body) = (self.content.slice_ref(key), self.content.slice_ref(body));
+        Message { key, body }
+    }
 }
 
 impl Debug for SealedMessage {
@@ -71,6 +78,24 @@ pub struct Message<K, T> {
 }
 
 impl<K, T> Message<K, T> {
+    /// Maps `Message<K, T> to `Message<V, T>` using the provided function.
+    pub fn map_key<V, F>(self, f: F) -> Message<V, T>
+    where
+        F: FnOnce(K) -> V,
+    {
+        let Self { key, body } = self;
+        Message { key: f(key), body }
+    }
+
+    /// Maps `Message<K, T> to `Message<K, V>` using the provided function.
+    pub fn map_body<V, F>(self, f: F) -> Message<K, V>
+    where
+        F: FnOnce(T) -> V,
+    {
+        let Self { key, body } = self;
+        Message { key, body: f(body) }
+    }
+
     /// Get a message referencing the key and body of this message.
     pub const fn by_ref(&self) -> Message<&K, &T> {
         let Self { key, body } = self;
@@ -139,6 +164,25 @@ impl<K, T> Message<K, T> {
 
         Ok(SealedMessage {
             content: ser.into_inner().into_inner().into(),
+        })
+    }
+
+    #[cfg(feature = "serde")]
+    /// Get a deserialized message by deserializing the body of this message.
+    ///
+    /// The key of the message will be a reference to the key of this message.
+    ///
+    /// # Errors
+    /// If the deserialization fails the error is forwarded.
+    pub fn deserialized<'t, V>(&'t self) -> Result<Message<&'t K, V>, ::rmp_serde::decode::Error>
+    where
+        T: AsRef<[u8]>,
+        V: ::serde::Deserialize<'t>,
+    {
+        let body = ::rmp_serde::from_slice(self.body.as_ref())?;
+        Ok(Message {
+            key: &self.key,
+            body,
         })
     }
 }
