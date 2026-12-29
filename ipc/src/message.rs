@@ -16,6 +16,15 @@ pub enum SerializeMessageError {
     Serialize(#[from] ::rmp_serde::encode::Error),
 }
 
+/// A message that has been sealed and is ready to be sent.
+///
+/// Cloning a sealed message is cheap.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SealedMessage {
+    /// Content of message.
+    pub(crate) content: Bytes,
+}
+
 /// A key-body message pair.
 #[derive(Debug, Clone, Copy)]
 pub struct Message<K, T> {
@@ -23,6 +32,79 @@ pub struct Message<K, T> {
     pub key: K,
     /// Body of message.
     pub body: T,
+}
+
+impl<K, T> Message<K, T> {
+    /// Get a message referencing the key and body of this message.
+    pub const fn by_ref(&self) -> Message<&K, &T> {
+        let Self { key, body } = self;
+        Message { key, body }
+    }
+
+    /// Get a message referencing the body and copying the key.
+    pub const fn body_by_ref(&self) -> Message<K, &T>
+    where
+        K: Copy,
+    {
+        let Self { key, body } = self;
+        Message { key: *key, body }
+    }
+
+    /// Get a message with a key and boyf of the `&[u8]` type.
+    pub fn as_slices(&self) -> Message<&[u8], &[u8]>
+    where
+        K: AsRef<[u8]>,
+        T: AsRef<[u8]>,
+    {
+        let Self { key, body } = self;
+        Message {
+            key: key.as_ref(),
+            body: body.as_ref(),
+        }
+    }
+
+    /// Get a [sealed][SealedMessage] message from this message.
+    ///
+    /// # Errors
+    /// If the key is too long a [KeySizeError] is returned.
+    pub fn sealed(&self) -> Result<SealedMessage, KeySizeError>
+    where
+        K: AsRef<[u8]>,
+        T: AsRef<[u8]>,
+    {
+        let Message { key, body } = self;
+        let mut msg = util::message_with_key(key.as_ref())?;
+        msg.extend_from_slice(body.as_ref());
+        Ok(SealedMessage {
+            content: msg.into(),
+        })
+    }
+
+    #[cfg(feature = "serde")]
+    /// Get a [sealed][SealedMessage] by serializing the body of this message.
+    ///
+    /// # Errors
+    /// If the key is too long the [KeySize][SerializeMessageError::KeySize] variant
+    /// is returned.
+    ///
+    /// If the message can't be serialized the [Serialize][SerializeMessageError::Serialize]
+    /// variant is returned.
+    pub fn serialized(&self) -> Result<SealedMessage, SerializeMessageError>
+    where
+        K: AsRef<[u8]>,
+        T: ::serde::Serialize,
+    {
+        use ::bytes::BufMut;
+
+        let Message { key, body } = self;
+        let msg = util::message_with_key(key.as_ref())?.writer();
+        let mut ser = ::rmp_serde::Serializer::new(msg);
+        body.serialize(&mut ser)?;
+
+        Ok(SealedMessage {
+            content: ser.into_inner().into_inner().into(),
+        })
+    }
 }
 
 impl<'a, T> Message<&'a [u8], T> {
@@ -53,39 +135,6 @@ impl<'a, T> Message<&'a [u8], T> {
             key: L::LABEL.as_bytes(),
             body,
         }
-    }
-}
-
-impl<K, T> Message<K, T> {
-    /// Get a full message by combining the message and key.
-    pub(crate) fn concat(&self) -> Result<Bytes, KeySizeError>
-    where
-        K: AsRef<[u8]>,
-        T: AsRef<[u8]>,
-    {
-        let Message { key, body } = self;
-        let mut msg = util::message_with_key(key.as_ref())?;
-        msg.extend_from_slice(body.as_ref());
-
-        Ok(msg.into())
-    }
-
-    #[cfg(feature = "serde")]
-    /// Get a full message by serializing the body.
-    pub(crate) fn serialized(&self) -> Result<Bytes, SerializeMessageError>
-    where
-        K: AsRef<[u8]>,
-        T: ::serde::Serialize,
-    {
-        use ::bytes::BufMut;
-
-        let Message { key, body } = self;
-        let msg = util::message_with_key(key.as_ref())?.writer();
-        let mut ser = ::rmp_serde::Serializer::new(msg);
-        body.serialize(&mut ser)?;
-        let msg = ser.into_inner().into_inner();
-
-        Ok(msg.into())
     }
 }
 

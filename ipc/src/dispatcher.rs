@@ -21,17 +21,15 @@ use ::log::trace;
 use ::uuid::Uuid;
 
 use crate::{
-    Config, Message, Sender,
+    Config, Sender,
     channel::{Channel, Outgoing, OutgoingSender, new_channel},
     dispatcher::{
         handler_fn::{BoundHandlerFn, HandlerFn},
         register::InitialRegister,
     },
-    util::{KeyExtractionError, KeySizeError, extract_key_message},
+    message::SealedMessage,
+    util::{KeyExtractionError, extract_key_message},
 };
-
-#[cfg(feature = "serde")]
-use crate::error::SerializeMessageError;
 
 mod handler_fn;
 pub(crate) mod register;
@@ -255,32 +253,9 @@ impl DispatcherBuilder {
     ///
     /// # Errors
     /// If the key of the message is too large.
-    pub fn welcome<K, T>(mut self, message: Message<K, T>) -> Result<Self, KeySizeError>
-    where
-        K: AsRef<[u8]>,
-        T: AsRef<[u8]>,
-    {
-        self.welcome = Some(message.concat()?);
-        Ok(self)
-    }
-
-    #[cfg(feature = "serde")]
-    /// Set a welcome message.
-    ///
-    /// The message is serialized.
-    ///
-    /// # Errors
-    /// If the message can't be deserialized, or if the key is too large.
-    pub fn welcome_serialized<K, T>(
-        mut self,
-        message: Message<K, T>,
-    ) -> Result<Self, SerializeMessageError>
-    where
-        K: AsRef<[u8]>,
-        T: ::serde::Serialize,
-    {
-        self.welcome = Some(message.serialized()?);
-        Ok(self)
+    pub fn welcome(mut self, message: SealedMessage) -> Self {
+        self.welcome = Some(message.content);
+        self
     }
 }
 
@@ -613,12 +588,17 @@ mod tests {
         init_log();
 
         let dir = Tempdir::new();
+        let dispatcher = Dispatcher::builder()
+            .config(Config {
+                connection_attempts: 3, // default is 7, which takes much longer
+                ..Config::new()
+            })
+            .finish();
+        let path = dir.join("ipc.sock");
+
+        let (conn, _) = dispatcher.connect_to(&path);
+
         block_on(async {
-            let dispatcher = Dispatcher::default();
-            let path = dir.join("ipc.sock");
-
-            let (conn, _) = dispatcher.connect_to(&path);
-
             match conn.timeout(Duration::from_millis(200)).await {
                 Timeout::Timeout => panic!("connect_to timed out, should fail"),
                 Timeout::Value(Err(err)) => {
@@ -762,17 +742,25 @@ mod tests {
             Timer::after(Duration::from_millis(50)).await;
 
             let body = &(u32::MAX / 2);
-            let result = broadcast.send_serialized(Message {
-                key: KEY2.as_bytes(),
-                body,
-            });
+            let result = broadcast.send(
+                Message {
+                    key: KEY2.as_bytes(),
+                    body,
+                }
+                .serialized()
+                .unwrap(),
+            );
 
             assert_matches!(result, Ok(..));
             let body = &String::from("Message From Connection");
-            let result = send.send_serialized(Message {
-                key: KEY1.as_bytes(),
-                body,
-            });
+            let result = send.send(
+                Message {
+                    key: KEY1.as_bytes(),
+                    body,
+                }
+                .serialized()
+                .unwrap(),
+            );
             assert_matches!(result, Ok(..));
 
             assert_matches!(listen_at.await, Timeout::Timeout);
@@ -811,7 +799,7 @@ mod tests {
         block_on(ex.run(async {
             let key = b"-";
             let body = &String::from("Hello");
-            let result = tx.send_serialized(Message { key, body });
+            let result = tx.send(Message { key, body }.serialized().unwrap());
             assert_matches!(result, Ok(..));
             assert_eq!(rx.pop_front().await.as_str(), body.as_str());
 
@@ -858,7 +846,7 @@ mod tests {
         block_on(ex.run(async {
             let key = b"-";
             let body = &String::from("Hello");
-            let result = tx.send_serialized(Message { key, body });
+            let result = tx.send(Message { key, body }.serialized().unwrap());
             assert_matches!(result, Ok(..));
             assert_eq!(rx.pop_front().await.as_str(), body.as_str());
 
@@ -928,14 +916,16 @@ mod tests {
         let path = dir.join("listener.sock");
         let key = b"-";
 
-        let body = String::from("Hello");
-        let message = Message { key, body: &body };
+        let body = "Hello";
+        let message = Message { key, body }.serialized().unwrap();
 
         let body_new = i32::MAX / 3;
         let message_new = Message {
             key,
-            body: &body_new,
-        };
+            body: body_new,
+        }
+        .serialized()
+        .unwrap();
 
         let (rx, tx) = SharedDeque::pair();
         let dispatcher = Dispatcher::builder()
@@ -972,7 +962,7 @@ mod tests {
                 Timeout::Timeout
             );
 
-            assert_matches!(sender.send_serialized(message), Ok(..));
+            assert_matches!(sender.send(message), Ok(..));
             assert_eq!(
                 rx.pop_front()
                     .timeout(Duration::from_millis(50))
@@ -994,7 +984,7 @@ mod tests {
                 Timeout::Value(Err(ListenError::Unlinked))
             );
 
-            assert_matches!(sender.send_serialized(message_new), Ok(..));
+            assert_matches!(sender.send(message_new), Ok(..));
             assert_eq!(
                 rx_new
                     .pop_front()
@@ -1025,19 +1015,27 @@ mod tests {
                     .deserialize_message::<[u64; 2]>()
                     .expects_response()
                     .handler(async |[a, b], tx| {
-                        _ = tx.send_serialized(Message {
-                            key: b"=",
-                            body: &(a * b),
-                        });
+                        _ = tx.send(
+                            Message {
+                                key: b"=",
+                                body: &(a * b),
+                            }
+                            .serialized()
+                            .unwrap(),
+                        );
                     })
                     .static_key(b"+")
                     .deserialize_message::<[u64; 2]>()
                     .expects_response()
                     .handler(async |[a, b], tx| {
-                        _ = tx.send_serialized(Message {
-                            key: b"=",
-                            body: &(a + b),
-                        })
+                        _ = tx.send(
+                            Message {
+                                key: b"=",
+                                body: &(a + b),
+                            }
+                            .serialized()
+                            .unwrap(),
+                        )
                     })
             })
             .finish()
@@ -1063,10 +1061,14 @@ mod tests {
         block_on(ex.run(async {
             Timer::after(Duration::from_millis(50)).await;
 
-            tx.send_serialized(Message {
-                key: b"*",
-                body: &[15, 3],
-            })
+            tx.send(
+                Message {
+                    key: b"*",
+                    body: &[15, 3],
+                }
+                .serialized()
+                .unwrap(),
+            )
             .unwrap();
 
             assert_eq!(
@@ -1074,10 +1076,14 @@ mod tests {
                 Timeout::Value(45)
             );
 
-            tx.send_serialized(Message {
-                key: b"+",
-                body: &[512, 64],
-            })
+            tx.send(
+                Message {
+                    key: b"+",
+                    body: &[512, 64],
+                }
+                .serialized()
+                .unwrap(),
+            )
             .unwrap();
 
             assert_eq!(
@@ -1101,10 +1107,14 @@ mod tests {
                     .deserialize_message::<[u64; 2]>()
                     .expects_response()
                     .handler(async |[a, b], tx| {
-                        _ = tx.send_serialized(Message {
-                            key: b"=",
-                            body: &(a + b),
-                        })
+                        _ = tx.send(
+                            Message {
+                                key: b"=",
+                                body: &(a + b),
+                            }
+                            .serialized()
+                            .unwrap(),
+                        )
                     })
             })
             .finish()
@@ -1118,10 +1128,14 @@ mod tests {
                     .expects_response()
                     .handler(async move |value: u64, tx| {
                         if value < 32 {
-                            _ = tx.send_serialized(Message {
-                                key: b"+",
-                                body: &[value, 1],
-                            });
+                            _ = tx.send(
+                                Message {
+                                    key: b"+",
+                                    body: &[value, 1],
+                                }
+                                .serialized()
+                                .unwrap(),
+                            );
                         } else {
                             queue.push_back(value);
                         }
@@ -1138,10 +1152,14 @@ mod tests {
         block_on(ex.run(async {
             Timer::after(Duration::from_millis(50)).await;
 
-            tx.send_serialized(Message {
-                key: b"+",
-                body: &[0, 1],
-            })
+            tx.send(
+                Message {
+                    key: b"+",
+                    body: &[0, 1],
+                }
+                .serialized()
+                .unwrap(),
+            )
             .unwrap();
 
             assert_eq!(
@@ -1149,10 +1167,14 @@ mod tests {
                 Timeout::Value(32)
             );
 
-            tx.send_serialized(Message {
-                key: b"+",
-                body: &[15, 3],
-            })
+            tx.send(
+                Message {
+                    key: b"+",
+                    body: &[15, 3],
+                }
+                .serialized()
+                .unwrap(),
+            )
             .unwrap();
 
             assert_eq!(
@@ -1160,10 +1182,14 @@ mod tests {
                 Timeout::Value(32)
             );
 
-            tx.send_serialized(Message {
-                key: b"+",
-                body: &[512, 64],
-            })
+            tx.send(
+                Message {
+                    key: b"+",
+                    body: &[512, 64],
+                }
+                .serialized()
+                .unwrap(),
+            )
             .unwrap();
 
             assert_eq!(
@@ -1182,11 +1208,14 @@ mod tests {
         let path = dir.join("listener.sock");
 
         let (listen, _) = Dispatcher::builder()
-            .welcome_serialized(Message {
-                key: b"hello",
-                body: "welcome",
-            })
-            .unwrap()
+            .welcome(
+                Message {
+                    key: b"hello",
+                    body: "welcome",
+                }
+                .serialized()
+                .unwrap(),
+            )
             .finish()
             .listen_at(&path);
 

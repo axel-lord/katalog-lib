@@ -19,10 +19,7 @@ pub mod error {
     };
 
     #[cfg(feature = "serde")]
-    pub use crate::{
-        message::SerializeMessageError, oneshot::OneshotSerializedError,
-        sender::SendSerializedError,
-    };
+    pub use crate::message::SerializeMessageError;
 }
 
 pub use crate::{
@@ -32,6 +29,3 @@ pub use crate::{
     oneshot::oneshot,
     sender::Sender,
 };
-
-#[cfg(feature = "serde")]
-pub use crate::oneshot::oneshot_serialized;
