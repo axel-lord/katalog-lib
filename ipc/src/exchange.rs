@@ -32,7 +32,6 @@ pub enum ExchangeError {
     #[error("no response was received")]
     NoResponse,
 }
-
 /// Send a single message to an ipc listener at the given path, then
 /// wait for a response with the given key.
 ///
@@ -46,7 +45,7 @@ pub async fn exchange(
     path: &Path,
     message: SealedMessage,
     response_key: &[u8],
-    err_response_key: &[u8],
+    err_response_key: Option<&[u8]>,
 ) -> Result<Message<Bytes, Bytes>, ExchangeError> {
     let stream = UnixStream::connect(path)
         .await
@@ -83,7 +82,9 @@ pub async fn exchange(
                     if key == response_key {
                         break Ok(Message { key, body });
                     }
-                    if key == err_response_key {
+                    if let Some(err_response_key) = err_response_key
+                        && key == err_response_key
+                    {
                         break Err(ExchangeError::ErrResponse(Message { key, body }));
                     }
                 }
@@ -94,4 +95,132 @@ pub async fn exchange(
         }
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use ::core::time::Duration;
+
+    use ::async_executor::LocalExecutor;
+    use ::async_io::{Timer, block_on};
+    use ::bytes::BytesMut;
+    use ::katalog_lib_test_help::{Tempdir, init_log};
+    use ::katalog_lib_timeout::TimeoutExt;
+
+    use crate::{Dispatcher, Message, exchange, message::SealedMessage};
+
+    #[test]
+    fn single_exchange() {
+        init_log();
+
+        let dir = Tempdir::new();
+        let path = dir.join("listener.sock");
+        let ex = LocalExecutor::new();
+
+        let (listen, _) = Dispatcher::builder()
+            .handler(|r| {
+                r.key("recv")
+                    .expects_response()
+                    .handler(async move |message, tx| {
+                        let Message { body, .. } = message;
+                        let mut body = BytesMut::from(body);
+                        body.extend_from_slice(b"-Response");
+                        tx.send(
+                            Message {
+                                key: "response",
+                                body,
+                            }
+                            .sealed()
+                            .unwrap(),
+                        )
+                        .unwrap();
+                    })
+            })
+            .finish()
+            .listen_at(&path);
+
+        let _listen = ex.spawn(listen);
+
+        fn msg(body: &str) -> SealedMessage {
+            Message { key: "recv", body }.sealed().unwrap()
+        }
+
+        let exch = async |body| {
+            exchange(&path, msg(body), b"response", None)
+                .timeout(Duration::from_millis(20))
+                .await
+                .unwrap()
+        };
+
+        block_on(ex.run(async {
+            Timer::after(Duration::from_millis(20)).await;
+
+            let response = exch("hello").await.unwrap();
+            assert_eq!(response.body, "hello-Response".as_bytes());
+
+            let response = exch("there").await.unwrap();
+            assert_eq!(response.body, "there-Response".as_bytes());
+
+            let response = exch("hi").await.unwrap();
+            assert_eq!(response.body, "hi-Response".as_bytes());
+        }));
+    }
+
+    #[test]
+    fn exchange_delayed() {
+        init_log();
+
+        let dir = Tempdir::new();
+        let path = dir.join("listener.sock");
+        let ex = LocalExecutor::new();
+
+        let (listen, _) = Dispatcher::builder()
+            .handler(|r| {
+                r.key("recv")
+                    .expects_response()
+                    .handler(async move |message, tx| {
+                        let Message { body, .. } = message;
+                        let mut body = BytesMut::from(body);
+                        body.extend_from_slice(b"-Response");
+                        Timer::after(Duration::from_millis(200)).await;
+                        tx.send(
+                            Message {
+                                key: "response",
+                                body,
+                            }
+                            .sealed()
+                            .unwrap(),
+                        )
+                        .unwrap();
+                    })
+            })
+            .finish()
+            .listen_at(&path);
+
+        let _listen = ex.spawn(listen);
+
+        fn msg(body: &str) -> SealedMessage {
+            Message { key: "recv", body }.sealed().unwrap()
+        }
+
+        let exch = async |body| {
+            exchange(&path, msg(body), b"response", None)
+                .timeout(Duration::from_millis(250))
+                .await
+                .unwrap()
+        };
+
+        block_on(ex.run(async {
+            Timer::after(Duration::from_millis(20)).await;
+
+            let response = exch("hello").await.unwrap();
+            assert_eq!(response.body, "hello-Response".as_bytes());
+
+            let response = exch("there").await.unwrap();
+            assert_eq!(response.body, "there-Response".as_bytes());
+
+            let response = exch("hi").await.unwrap();
+            assert_eq!(response.body, "hi-Response".as_bytes());
+        }));
+    }
 }

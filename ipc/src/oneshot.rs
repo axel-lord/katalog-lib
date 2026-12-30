@@ -61,3 +61,60 @@ pub async fn oneshot(path: &Path, message: SealedMessage) -> Result<(), OneshotE
     ex.run(write_outgoing).await.map_err(OneshotError::Write)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use ::core::time::Duration;
+
+    use ::async_executor::LocalExecutor;
+    use ::async_io::{Timer, block_on};
+    use ::katalog_lib_test_help::{Tempdir, init_log};
+    use ::katalog_lib_timeout::TimeoutExt;
+    use ::katalog_lib_unsync::SharedDeque;
+
+    use crate::{Dispatcher, Message, message::SealedMessage, oneshot};
+
+    #[test]
+    fn single_oneshot() {
+        init_log();
+
+        let dir = Tempdir::new();
+        let path = dir.join("listener.sock");
+        let (tx, rx) = SharedDeque::pair();
+        let ex = LocalExecutor::new();
+
+        let (listen, _) = Dispatcher::builder()
+            .handler(|r| {
+                r.key("recv").handler(async move |message| {
+                    tx.push_back(message.body);
+                })
+            })
+            .finish()
+            .listen_at(&path);
+
+        let _listen = ex.spawn(listen);
+        let recv = async || {
+            rx.pop_front()
+                .timeout(Duration::from_millis(20))
+                .await
+                .unwrap()
+        };
+
+        fn msg(body: &str) -> SealedMessage {
+            Message { key: "recv", body }.sealed().unwrap()
+        }
+
+        block_on(ex.run(async {
+            Timer::after(Duration::from_millis(20)).await;
+
+            oneshot(&path, msg("hello")).await.unwrap();
+            assert_eq!(recv().await, "hello".as_bytes());
+
+            oneshot(&path, msg("there")).await.unwrap();
+            assert_eq!(recv().await, "there".as_bytes());
+
+            oneshot(&path, msg("hi")).await.unwrap();
+            assert_eq!(recv().await, "hi".as_bytes());
+        }));
+    }
+}
