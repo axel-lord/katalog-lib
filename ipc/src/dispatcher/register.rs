@@ -3,12 +3,14 @@
 //! This module contains a mix of types used to define
 //! the typestate builder.
 
-use ::core::{fmt::Debug, marker::PhantomData};
-use ::std::rc::Rc;
+use ::core::fmt::{self, Debug};
+use ::std::{io::Write, rc::Rc};
 
-use ::bytes::Bytes;
+use ::bytes::{BufMut, Bytes, BytesMut};
 
-use crate::{DispatcherBuilder, Message, Sender, dispatcher::handler_fn::HandlerFn};
+use crate::{
+    DispatcherBuilder, Message, Sender, dispatcher::handler_fn::HandlerFn, message::SealedMessage,
+};
 
 use self::private::*;
 
@@ -18,27 +20,35 @@ pub(crate) mod private {
     use ::bytes::Bytes;
 
     /// Register has no response.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[derive(Debug)]
     pub struct ExpectsNoResponse {
-        /// Prevent construction and size.
-        _p: !,
+        /// Prevent construction.
+        pub(crate) _p: (),
     }
 
     /// Register will respond.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[derive(Debug)]
     pub struct ExpectsResponse {
-        /// Prevent construction and size.
-        _p: !,
+        /// Prevent construction.
+        pub(crate) _p: (),
+    }
+
+    /// Register is fallible and will respond by return type.
+    #[derive(Debug)]
+    pub struct FallibleResponse {
+        /// Prevent construction.
+        pub(crate) err_key: Bytes,
     }
 
     /// Register has no key.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[derive(Debug)]
     pub struct HasNoKey {
         /// Prevent construction.
         pub(crate) _p: (),
     }
+
     /// Builder has a key.
-    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+    #[derive(Debug)]
     pub struct HasKey {
         /// Key of builder. If none builder is a fallback builder.
         pub(crate) key: Option<Bytes>,
@@ -54,7 +64,7 @@ pub struct Register<'d, K, R> {
     /// Key to register with.
     key: K,
     /// Message transform.
-    _p: PhantomData<fn() -> R>,
+    response: R,
 }
 
 /// Initial type-state of [Register].
@@ -66,13 +76,13 @@ impl<'d, K, R> Register<'d, K, R> {
         let Self {
             disp,
             key: _,
-            _p: message,
+            response,
         } = self;
 
         Register {
             disp,
             key: HasKey { key: Some(key) },
-            _p: message,
+            response,
         }
     }
 
@@ -81,23 +91,27 @@ impl<'d, K, R> Register<'d, K, R> {
         let Self {
             disp,
             key: _,
-            _p: message,
+            response,
         } = self;
 
         Register {
             disp,
             key: HasKey { key: None },
-            _p: message,
+            response,
         }
     }
 
     /// Change response of key.
-    fn handler_<T>(self) -> Register<'d, K, T> {
-        let Self { disp, key, _p: _ } = self;
+    fn response_<T>(self, response: T) -> Register<'d, K, T> {
+        let Self {
+            disp,
+            key,
+            response: _,
+        } = self;
         Register {
             disp,
             key,
-            _p: PhantomData,
+            response,
         }
     }
 }
@@ -108,7 +122,7 @@ impl<'d> InitialRegister<'d> {
         Self {
             disp,
             key: HasNoKey { _p: () },
-            _p: PhantomData,
+            response: ExpectsNoResponse { _p: () },
         }
     }
 }
@@ -134,7 +148,17 @@ impl<'d, K> Register<'d, K, ExpectsNoResponse> {
     /// Registered handler expects a [Sender] to send
     /// a response to.
     pub fn expects_response(self) -> Register<'d, K, ExpectsResponse> {
-        self.handler_()
+        self.response_(ExpectsResponse { _p: () })
+    }
+
+    /// Expects to respond using a fallible handler.
+    ///
+    /// `err_key` is the key of the response message to send on failure, the body will be the
+    /// error message.
+    ///
+    /// If more complex interactions are desired use [`expects_response`][Register::expects_response]:
+    pub fn fallible(self, err_key: impl Into< Bytes>) -> Register<'d, K, FallibleResponse> {
+        self.response_(FallibleResponse { err_key: err_key.into() })
     }
 }
 
@@ -184,6 +208,65 @@ impl<'d> Register<'d, HasKey, ExpectsResponse> {
                 let handler = Rc::clone(&handler);
                 let sender = Sender::new(sender);
                 Box::pin(async move { handler(Message { key, body }, sender).await })
+            })),
+        );
+
+        InitialRegister::new(disp)
+    }
+}
+
+impl<'d> Register<'d, HasKey, FallibleResponse> {
+    /// Assign a handler returning a response and finish registration.
+    ///
+    /// The handler expects a [Sender] as it's second argument.
+    pub fn handler<H, E>(self, handler: H) -> InitialRegister<'d>
+    where
+        H: 'static + AsyncFn(Message<Bytes, Bytes>) -> Result<SealedMessage, E>,
+        E: fmt::Display,
+    {
+        let Self {
+            key: HasKey { key },
+            response: FallibleResponse { err_key },
+            disp,
+            ..
+        } = self;
+        let handler = Rc::new(handler);
+
+        disp.insert_handler(
+            key,
+            HandlerFn::WithResponse(Rc::new(move |key, body, sender| {
+                let handler = Rc::clone(&handler);
+                let sender = Sender::new(sender);
+                let err_key = err_key.clone();
+                Box::pin(async move {
+                    let err = match handler(Message { key, body }).await {
+                        Err(err) => err,
+                        Ok(message) => {
+                            if let Err(err) = sender.send(message) {
+                                ::log::warn!("could not send response message\n{err}")
+                            }
+                            return;
+                        }
+                    };
+
+                    let mut buf = BytesMut::new().writer();
+                    _ = write!(buf, "{err:#}");
+
+                    let key = &err_key;
+                    let body = buf.into_inner();
+
+                    let message = match (Message { key, body }.sealed()) {
+                        Err(err) => {
+                            ::log::error!("could not seal error response\n{err}");
+                            return;
+                        }
+                        Ok(message) => message,
+                    };
+
+                    if let Err(err) = sender.send(message) {
+                        ::log::warn!("could not send error reponse message\n{err}")
+                    }
+                })
             })),
         );
 

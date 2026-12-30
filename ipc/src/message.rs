@@ -2,7 +2,7 @@
 
 use ::core::fmt::{self, Debug};
 
-use ::bytes::Bytes;
+use ::bytes::{Bytes, BytesMut};
 
 use crate::util::{self, KeySize, KeySizeError};
 
@@ -78,6 +78,24 @@ pub struct Message<K, T> {
 }
 
 impl<K, T> Message<K, T> {
+    /// Get a `Message<Bytes, Bytes>` with the same content as the current message.
+    pub fn to_bytes_message(&self) -> Message<Bytes, Bytes>
+    where
+        K: AsRef<[u8]>,
+        T: AsRef<[u8]>,
+    {
+        let mut key = BytesMut::new();
+        key.extend_from_slice(self.key.as_ref());
+
+        let mut body = BytesMut::new();
+        body.extend_from_slice(self.body.as_ref());
+
+        let key = Bytes::from(key);
+        let body = Bytes::from(body);
+
+        Message { key, body }
+    }
+
     /// Maps `Message<K, T> to `Message<V, T>` using the provided function.
     pub fn map_key<V, F>(self, f: F) -> Message<V, T>
     where
@@ -109,6 +127,16 @@ impl<K, T> Message<K, T> {
     {
         let Self { key, body } = self;
         Message { key: *key, body }
+    }
+
+    /// Get a `by_ref` message where the body is a string reference, if it is valid utf-8.
+    pub fn by_ref_utf8(&self) -> Option<Message<&K, &str>>
+    where
+        T: AsRef<[u8]>,
+    {
+        let Self { key, body } = self;
+        let body = str::from_utf8(body.as_ref()).ok()?;
+        Some(Message { key, body })
     }
 
     /// Get a message with a key and boyf of the `&[u8]` type.

@@ -570,7 +570,7 @@ mod tests {
     #[cfg(feature = "serde")]
     use ::core::cell::Cell;
 
-    use ::core::assert_matches;
+    use ::core::{assert_matches, iter};
 
     use ::async_io::block_on;
     use ::katalog_lib_test_help::{Tempdir, init_log};
@@ -1227,5 +1227,96 @@ mod tests {
                 Timeout::Value(String::from("welcome")),
             )
         }))
+    }
+
+    #[test]
+    pub fn fallible_handler() {
+        init_log();
+
+        let dir = Tempdir::new();
+        let path = dir.join("listener.sock");
+
+        let (listen, _) = Dispatcher::builder()
+            .handler(|r| {
+                r.key("len-even")
+                    .fallible("not-even")
+                    .handler(async |message| {
+                        if message.body.len() % 2 == 0 {
+                            Ok(Message {
+                                key: "is-even".into(),
+                                ..message
+                            }
+                            .sealed()
+                            .unwrap())
+                        } else {
+                            Err(String::from_utf8_lossy(&message.body).into_owned())
+                        }
+                    })
+            })
+            .finish()
+            .listen_at(&path);
+
+        let (tx, rx) = SharedDeque::<Result<Bytes, Bytes>>::pair();
+        let err_tx = tx.clone();
+
+        let (conn, sender) = Dispatcher::builder()
+            .handler(|r| {
+                r.key("is-even")
+                    .handler(async move |message| tx.push_back(Ok(message.body)))
+                    .key("not-even")
+                    .handler(async move |message| err_tx.push_back(Err(message.body)))
+            })
+            .finish()
+            .connect_to(&path);
+
+        let ex = LocalExecutor::new();
+
+        let _listen = ex.spawn(listen);
+        let _conn = ex.spawn(conn);
+
+        let recv = async || {
+            rx.pop_front()
+                .timeout(Duration::from_millis(20))
+                .await
+                .unwrap()
+        };
+
+        let send = |body: &str| {
+            sender.send(
+                Message {
+                    key: "len-even",
+                    body,
+                }
+                .sealed()
+                .unwrap(),
+            )
+        };
+
+        block_on(ex.run(async {
+            send("even").unwrap();
+            assert_eq!(recv().await.unwrap(), "even".as_bytes());
+
+            send("odd").unwrap();
+            assert_eq!(recv().await.unwrap_err(), "odd".as_bytes());
+
+            send("next").unwrap();
+            assert_eq!(recv().await.unwrap(), "next".as_bytes());
+
+            send("timeout").unwrap();
+            assert_eq!(recv().await.unwrap_err(), "timeout".as_bytes());
+
+            for _ in 0..128 {
+                let body: String = iter::from_fn(|| Some(::rand::random::<char>()))
+                    .take(::rand::random_range(16..256))
+                    .collect();
+
+                send(&body).unwrap();
+                if body.len() % 2 == 0 {
+                    assert_eq!(recv().await.unwrap(), body.as_bytes());
+                } else {
+                    assert_eq!(recv().await.unwrap_err(), body.as_bytes());
+                }
+            }
+        }));
     }
 }

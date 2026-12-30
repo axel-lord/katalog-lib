@@ -35,3 +35,4 @@ workspace = true
 env_logger = { workspace = true }
 pretty_assertions = { workspace = true }
 katalog-lib-test-help = { workspace = true }
+rand = { workspace = true }
