@@ -157,8 +157,8 @@ impl<'d, K> Register<'d, K, ExpectsNoResponse> {
     /// error message.
     ///
     /// If more complex interactions are desired use [`expects_response`][Register::expects_response]:
-    pub fn fallible(self, err_key: Bytes) -> Register<'d, K, FallibleResponse> {
-        self.response_(FallibleResponse { err_key })
+    pub fn fallible(self, err_key: impl Into< Bytes>) -> Register<'d, K, FallibleResponse> {
+        self.response_(FallibleResponse { err_key: err_key.into() })
     }
 }
 
