@@ -16,6 +16,15 @@ pub enum SerializeMessageError {
     Serialize(#[from] ::rmp_serde::encode::Error),
 }
 
+#[cfg(feature = "serde")]
+/// A [Message] could not be deserialized.
+#[derive(Debug, ::thiserror::Error)]
+pub enum DeserializeMessageError {
+    /// Message could not be serialized.
+    #[error("could not deserialize message\n{0}")]
+    Deserialize(#[from] ::rmp_serde::decode::Error),
+}
+
 /// A message that has been sealed and is ready to be sent.
 ///
 /// Cloning a sealed message is cheap.
@@ -144,7 +153,7 @@ impl<K, T> Message<K, T> {
     ///
     /// # Errors
     /// If the deserialization fails the error is forwarded.
-    pub fn deserialized<'t, V>(&'t self) -> Result<Message<&'t K, V>, ::rmp_serde::decode::Error>
+    pub fn deserialized<'t, V>(&'t self) -> Result<Message<&'t K, V>, DeserializeMessageError>
     where
         T: AsRef<[u8]>,
         V: ::serde::Deserialize<'t>,
@@ -235,12 +244,12 @@ impl<K, T> Message<K, T> {
     ///
     /// # Errors
     /// If the deserialization fails the error is forwarded.
-    pub fn body_deserialized<'t, V>(&'t self) -> Result<V, ::rmp_serde::decode::Error>
+    pub fn body_deserialized<'t, V>(&'t self) -> Result<V, DeserializeMessageError>
     where
         T: AsRef<[u8]>,
         V: ::serde::Deserialize<'t>,
     {
-        ::rmp_serde::from_slice(self.body.as_ref())
+        ::rmp_serde::from_slice(self.body.as_ref()).map_err(DeserializeMessageError::Deserialize)
     }
 }
 
