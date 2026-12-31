@@ -20,7 +20,7 @@ pub mod error {
     };
 
     #[cfg(feature = "serde")]
-    pub use crate::message::SerializeMessageError;
+    pub use crate::message::{DeserializeMessageError, SerializeMessageError};
 }
 
 pub use crate::{
