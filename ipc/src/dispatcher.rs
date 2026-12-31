@@ -21,14 +21,13 @@ use ::log::trace;
 use ::uuid::Uuid;
 
 use crate::{
-    Config, Sender,
+    Config, Message, Sender,
     channel::{Channel, Outgoing, OutgoingSender, new_channel},
     dispatcher::{
         handler_fn::{BoundHandlerFn, HandlerFn},
         register::InitialRegister,
     },
     message::SealedMessage,
-    util::{KeyExtractionError, extract_key_message},
 };
 
 mod handler_fn;
@@ -181,17 +180,6 @@ pub enum ListenError {
     Rename(io::Error),
 }
 
-/// Error returned when dispatch fails.
-#[derive(Debug, ::thiserror::Error)]
-pub enum DispatchError {
-    /// No handler could be found for the given key.
-    #[error(transparent)]
-    MissingDisopatcher(#[from] MissingHandlerError),
-    /// The key could not be extracted.
-    #[error(transparent)]
-    KeyExtraction(#[from] KeyExtractionError),
-}
-
 /// Builder for a dispatcher, allows registering handlers
 /// and a fallback without async code.
 #[derive(Debug, Clone, Default)]
@@ -204,7 +192,7 @@ pub struct DispatcherBuilder {
     config: Rc<Config>,
     /// Welcome message sent to new connections
     /// of listener. And as first message for connections.
-    welcome: Option<Bytes>,
+    welcome: Option<SealedMessage>,
 }
 
 impl DispatcherBuilder {
@@ -254,7 +242,7 @@ impl DispatcherBuilder {
     /// # Errors
     /// If the key of the message is too large.
     pub fn welcome(mut self, message: SealedMessage) -> Self {
-        self.welcome = Some(message.content);
+        self.welcome = Some(message);
         self
     }
 }
@@ -306,14 +294,14 @@ impl Dispatcher {
     fn get_handler(
         &self,
         key: Bytes,
-        message: Bytes,
+        body: Bytes,
     ) -> Result<(HandlerFn, Bytes), MissingHandlerError> {
         if let Some(handler) = self.inner.handlers.get(&key).cloned() {
-            Ok((handler, message))
+            Ok((handler, body))
         } else if let Some(handler) = self.inner.fallback.clone() {
-            Ok((handler, message))
+            Ok((handler, body))
         } else {
-            Err(MissingHandlerError { key, message })
+            Err(MissingHandlerError { key, message: body })
         }
     }
 
@@ -322,10 +310,13 @@ impl Dispatcher {
     /// # Errors
     /// If the key of the message can't be extracted.
     /// Or if no dispatcher exists for the key of the message and no fallback handler is set.
-    pub(crate) fn dispatch(&self, message: Bytes) -> Result<BoundHandlerFn, DispatchError> {
-        let (key, message) = extract_key_message(message)?;
-        let (handler, message) = self.get_handler(key.clone(), message)?;
-        Ok(handler.bind(key, message))
+    pub(crate) fn dispatch(
+        &self,
+        message: SealedMessage,
+    ) -> Result<BoundHandlerFn, MissingHandlerError> {
+        let Message { key, body } = message.unsealed();
+        let (handler, body) = self.get_handler(key.clone(), body)?;
+        Ok(handler.bind(key, body))
     }
 
     /// Connect a channel for the given stream.
@@ -1246,8 +1237,7 @@ mod tests {
                                 key: "is-even".into(),
                                 ..message
                             }
-                            .sealed()
-                            .unwrap())
+                            .sealed())
                         } else {
                             Err(String::from_utf8_lossy(&message.body).into_owned())
                         }
@@ -1287,8 +1277,7 @@ mod tests {
                     key: "len-even",
                     body,
                 }
-                .sealed()
-                .unwrap(),
+                .sealed(),
             )
         };
 

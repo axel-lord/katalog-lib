@@ -7,13 +7,13 @@ use ::std::{
 };
 
 use ::async_net::unix::UnixStream;
-use ::bytes::{Bytes, BytesMut};
+use ::bytes::BytesMut;
 use ::futures_lite::io::{AsyncReadExt, AsyncWriteExt};
 use ::katalog_lib_timeout::{Timeout, TimeoutExt};
 use ::katalog_lib_unsync::{SharedDeque, WeakDeque};
 use ::log::trace;
 
-use crate::{Config, util::MessageSize};
+use crate::{Config, message::SealedMessage};
 
 /// Reason reading/writing from/to a stream stopped, not
 /// including errors.
@@ -77,7 +77,7 @@ async fn ping(
     config: &Config,
     break_condition: Option<&dyn Fn() -> bool>,
 ) -> ControlFlow<Result<Stop, io::Error>> {
-    let null: MessageSize = 0;
+    let null: u64 = 0;
     let result = write_to_stream(stream, &null.to_be_bytes(), config, break_condition).await;
     trace!("sent ping {result:?}");
     result
@@ -126,7 +126,7 @@ async fn read_from_stream(
 
 /// Incoming message.
 #[derive(Debug, Clone)]
-struct Incoming(Bytes);
+struct Incoming(SealedMessage);
 
 /// Receive incoming messages forwarding them through `sender`.
 ///
@@ -140,7 +140,7 @@ async fn receive_incoming(
     let break_condition: &dyn Fn() -> bool = &|| sender.is_disconnected();
     let break_condition = Some(break_condition);
 
-    let mut buf = [0u8; size_of::<MessageSize>()];
+    let mut buf = [0u8; size_of::<u64>()];
     loop {
         if let Break(result) =
             read_from_stream(&mut stream, &mut buf, &config, break_condition).await
@@ -148,10 +148,10 @@ async fn receive_incoming(
             return result;
         }
 
-        let message_size = MessageSize::from_le_bytes(buf);
+        let message_size = u64::from_le_bytes(buf);
 
         // Stop message magic number.
-        if message_size == MessageSize::MAX {
+        if message_size == u64::MAX {
             return Ok(Stop::Break);
         }
 
@@ -174,7 +174,11 @@ async fn receive_incoming(
             return result;
         }
 
-        if sender.push_back(Incoming(buf.into())).is_err() {
+        let Ok(message) = SealedMessage::new(buf.into()) else {
+            return Err(io::Error::other("received message not valid"));
+        };
+
+        if sender.push_back(Incoming(message)).is_err() {
             return Ok(Stop::Break);
         }
     }
@@ -184,7 +188,7 @@ async fn receive_incoming(
 #[derive(Debug, Clone)]
 pub(crate) enum Outgoing {
     /// Send bytes as a message.
-    Message(Bytes),
+    Message(SealedMessage),
     /// Kill the channel.
     Kill,
 }
@@ -223,8 +227,7 @@ async fn send_outgoing(
 
         match message {
             Outgoing::Message(message) => {
-                let message_size: MessageSize =
-                    message.len().try_into().map_err(io::Error::other)?;
+                let message_size = message.content.len() as u64;
 
                 // Reject large messages.
                 if message_size > config.max_sent_size {
@@ -244,13 +247,13 @@ async fn send_outgoing(
                 }
 
                 if let Break(result) =
-                    write_to_stream(&mut stream, &message, &config, break_condition).await
+                    write_to_stream(&mut stream, &message.content, &config, break_condition).await
                 {
                     return result;
                 }
             }
             Outgoing::Kill => {
-                let message = &MessageSize::MAX.to_le_bytes();
+                let message = &u64::MAX.to_le_bytes();
                 if let Break(result) =
                     write_to_stream(&mut stream, message, &config, break_condition).await
                 {
@@ -313,18 +316,6 @@ impl OutgoingSender {
         self.weak.push_back(message)
     }
 
-    /// Send a message.
-    ///
-    /// # Errors
-    /// If there are no receivers the message is returned.
-    pub fn send(&self, message: Bytes) -> Result<(), Bytes> {
-        match self.send_raw(Outgoing::Message(message)) {
-            Ok(_) => Ok(()),
-            Err(Outgoing::Message(message)) => Err(message),
-            Err(..) => unreachable!(),
-        }
-    }
-
     /// Send a kill message to the channel.
     ///
     /// If the channel is already closed `false` is returned.
@@ -343,7 +334,7 @@ pub(crate) struct IncomingReceiver {
 
 impl IncomingReceiver {
     /// Receive a message. None if channel is closed.
-    pub async fn recv(&self) -> Option<Bytes> {
+    pub async fn recv(&self) -> Option<SealedMessage> {
         let Incoming(message) = self.weak.pop_front().await?;
         Some(message)
     }
@@ -400,7 +391,9 @@ mod tests {
 
     use ::futures_lite::future::Zip;
     use ::katalog_lib_test_help::init_log;
-    use ::pretty_assertions::*;
+    use ::pretty_assertions::assert_eq;
+
+    use crate::Message;
 
     use super::*;
 
@@ -434,23 +427,32 @@ mod tests {
 
         let executor = ::async_executor::LocalExecutor::new();
 
+        fn msg(body: &str) -> Message<&'_ str, &'_ str> {
+            Message { key: "-", body }
+        }
+
         ::async_io::block_on(executor.run(async {
             let mut task_a = executor.spawn(channel_a);
             let mut task_b = executor.spawn(channel_b);
 
-            outgoing.send("Hello there!".as_bytes().into()).unwrap();
+            outgoing
+                .send_raw(Outgoing::Message(msg("Hello there!").sealed()))
+                .unwrap();
 
-            let message = incoming.recv().await;
-            let message = String::from_utf8(message.unwrap().into()).unwrap();
+            assert_eq!(
+                incoming.recv().await.unwrap().unsealed(),
+                msg("Hello there!")
+            );
 
-            assert_str_eq!(message, "Hello there!");
+            outgoing
+                .send_raw(Outgoing::Message(msg("Hello there2!").sealed()))
+                .unwrap();
 
-            outgoing.send("Hello there2!".as_bytes().into()).unwrap();
+            assert_eq!(
+                incoming.recv().await.unwrap().unsealed(),
+                msg("Hello there2!")
+            );
 
-            let message = incoming.recv().await;
-            let message = String::from_utf8(message.unwrap().into()).unwrap();
-
-            assert_str_eq!(message, "Hello there2!");
             drop((h_a, h_b));
             ::log::info!("waiting for stop");
 

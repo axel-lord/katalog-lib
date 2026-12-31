@@ -13,11 +13,10 @@ pub mod error {
     //! Error types returned by functions in crate.
 
     pub use crate::{
-        dispatcher::{ConnectError, DispatchError, ListenError, MissingHandlerError},
+        dispatcher::{ConnectError, ListenError, MissingHandlerError},
         exchange::ExchangeError,
         oneshot::OneshotError,
         sender::SendError,
-        util::{KeyExtractionError, KeySizeError},
     };
 
     #[cfg(feature = "serde")]
