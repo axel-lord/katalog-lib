@@ -27,7 +27,7 @@ pub use crate::{
     config::Config,
     dispatcher::{Dispatcher, DispatcherBuilder, register::Register},
     exchange::exchange,
-    message::Message,
+    message::{Message, SealedMessage},
     oneshot::oneshot,
     sender::Sender,
 };

@@ -232,7 +232,7 @@ mod tests {
         let _listen = ex.spawn(listen);
 
         fn msg(body: &str) -> Message<Bytes, Bytes> {
-            Message { key: "recv", body }.to_bytes_message()
+            Message { key: "recv", body }.to_bytes()
         }
 
         let exch = async |msg| {
