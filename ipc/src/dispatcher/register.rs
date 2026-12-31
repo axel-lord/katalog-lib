@@ -157,8 +157,10 @@ impl<'d, K> Register<'d, K, ExpectsNoResponse> {
     /// error message.
     ///
     /// If more complex interactions are desired use [`expects_response`][Register::expects_response]:
-    pub fn fallible(self, err_key: impl Into< Bytes>) -> Register<'d, K, FallibleResponse> {
-        self.response_(FallibleResponse { err_key: err_key.into() })
+    pub fn fallible(self, err_key: impl Into<Bytes>) -> Register<'d, K, FallibleResponse> {
+        self.response_(FallibleResponse {
+            err_key: err_key.into(),
+        })
     }
 }
 
@@ -255,15 +257,7 @@ impl<'d> Register<'d, HasKey, FallibleResponse> {
                     let key = &err_key;
                     let body = buf.into_inner();
 
-                    let message = match (Message { key, body }.sealed()) {
-                        Err(err) => {
-                            ::log::error!("could not seal error response\n{err}");
-                            return;
-                        }
-                        Ok(message) => message,
-                    };
-
-                    if let Err(err) = sender.send(message) {
+                    if let Err(err) = sender.send(Message { key, body }.sealed()) {
                         ::log::warn!("could not send error reponse message\n{err}")
                     }
                 })

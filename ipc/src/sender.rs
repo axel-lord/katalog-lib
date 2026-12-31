@@ -1,13 +1,13 @@
 //! [Sender] impl
 
-use crate::{channel::OutgoingSender, message::SealedMessage, util::KeySizeError};
+use crate::{
+    channel::{Outgoing, OutgoingSender},
+    message::SealedMessage,
+};
 
 /// Error which may occurr when sending byte messages.
 #[derive(Debug, ::thiserror::Error)]
 pub enum SendError {
-    /// Key was too large.
-    #[error(transparent)]
-    KeySize(#[from] KeySizeError),
     /// No receiver was available.
     #[error("no receiver available for message")]
     Disconnected(SealedMessage),
@@ -32,7 +32,7 @@ impl Sender {
     /// If the message is malformed, or the channel has been closed.
     pub fn send(&self, message: SealedMessage) -> Result<(), SendError> {
         self.tx
-            .send(message.content.clone())
+            .send_raw(Outgoing::Message(message.clone()))
             .map_err(|_| SendError::Disconnected(message))
     }
 }

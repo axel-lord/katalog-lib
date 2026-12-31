@@ -9,7 +9,6 @@ use ::bytes::Bytes;
 use crate::{
     Message,
     channel::{self, Channel},
-    error::KeySizeError,
     message::SealedMessage,
 };
 
@@ -19,9 +18,6 @@ pub enum ExchangeError {
     /// [UnixStream::connect] errored.
     #[error("could not connect to listener\n{0}")]
     Connect(::std::io::Error),
-    /// The key of the given message was too large.
-    #[error(transparent)]
-    KeySize(#[from] KeySizeError),
     /// The message could not be sent.
     #[error("could not send message")]
     Send(SealedMessage),
@@ -62,7 +58,7 @@ pub async fn exchange(
     let outgoing = handle.outgoing();
 
     if outgoing
-        .send_raw(channel::Outgoing::Message(message.content.clone()))
+        .send_raw(channel::Outgoing::Message(message.clone()))
         .is_err()
     {
         return Err(ExchangeError::Send(message));
@@ -77,20 +73,14 @@ pub async fn exchange(
             let Some(msg) = incoming.recv().await else {
                 break Err(ExchangeError::NoResponse);
             };
-            match crate::util::extract_key_message(msg.clone()) {
-                Ok((key, body)) => {
-                    if key == response_key {
-                        break Ok(Message { key, body });
-                    }
-                    if let Some(err_response_key) = err_response_key
-                        && key == err_response_key
-                    {
-                        break Err(ExchangeError::ErrResponse(Message { key, body }));
-                    }
-                }
-                Err(err) => {
-                    ::log::error!("could not extract key and body from message\n{msg:?}\n{err}")
-                }
+            let Message { key, body } = msg.unsealed();
+            if key == response_key {
+                break Ok(Message { key, body });
+            }
+            if let Some(err_response_key) = err_response_key
+                && key == err_response_key
+            {
+                break Err(ExchangeError::ErrResponse(Message { key, body }));
             }
         }
     })
@@ -130,8 +120,7 @@ mod tests {
                                 key: "response",
                                 body,
                             }
-                            .sealed()
-                            .unwrap(),
+                            .sealed(),
                         )
                         .unwrap();
                     })
@@ -142,7 +131,7 @@ mod tests {
         let _listen = ex.spawn(listen);
 
         fn msg(body: &str) -> SealedMessage {
-            Message { key: "recv", body }.sealed().unwrap()
+            Message { key: "recv", body }.sealed()
         }
 
         let exch = async |body| {
@@ -188,8 +177,7 @@ mod tests {
                                 key: "response",
                                 body,
                             }
-                            .sealed()
-                            .unwrap(),
+                            .sealed(),
                         )
                         .unwrap();
                     })
@@ -200,7 +188,7 @@ mod tests {
         let _listen = ex.spawn(listen);
 
         fn msg(body: &str) -> SealedMessage {
-            Message { key: "recv", body }.sealed().unwrap()
+            Message { key: "recv", body }.sealed()
         }
 
         let exch = async |body| {
@@ -257,21 +245,21 @@ mod tests {
         block_on(ex.run(async {
             Timer::after(Duration::from_millis(20)).await;
 
-            let response = exch(msg("hello").sealed().unwrap()).await.unwrap_err();
+            let response = exch(msg("hello").sealed()).await.unwrap_err();
             let ExchangeError::ErrResponse(response) = response else {
                 panic!("returend response was not `ErrResponse`\n{response:#?}");
             };
             assert_eq!(response.key, "err".as_bytes());
             assert_eq!(response.body, "hello".as_bytes());
 
-            let response = exch(msg("there").sealed().unwrap()).await.unwrap_err();
+            let response = exch(msg("there").sealed()).await.unwrap_err();
             let ExchangeError::ErrResponse(response) = response else {
                 panic!("returend response was not `ErrResponse`\n{response:#?}");
             };
             assert_eq!(response.key, "err".as_bytes());
             assert_eq!(response.body, "there".as_bytes());
 
-            let response = exch(msg("hi").sealed().unwrap()).await.unwrap_err();
+            let response = exch(msg("hi").sealed()).await.unwrap_err();
             let ExchangeError::ErrResponse(response) = response else {
                 panic!("returend response was not `ErrResponse`\n{response:#?}");
             };

@@ -8,7 +8,6 @@ use ::async_net::unix::UnixStream;
 use crate::{
     channel::{self, Channel},
     message::SealedMessage,
-    util::KeySizeError,
 };
 
 /// Errors encountered sending a oneshot message.
@@ -17,9 +16,6 @@ pub enum OneshotError {
     /// [UnixStream::connect] errored.
     #[error("could not connect to listener\n{0}")]
     Connect(::std::io::Error),
-    /// The key of the given message was too large.
-    #[error(transparent)]
-    KeySize(#[from] KeySizeError),
     /// The message could not be sent.
     #[error("could not send message")]
     Send(SealedMessage),
@@ -48,7 +44,7 @@ pub async fn oneshot(path: &Path, message: SealedMessage) -> Result<(), OneshotE
     let outgoing = handle.outgoing();
 
     if outgoing
-        .send_raw(channel::Outgoing::Message(message.content.clone()))
+        .send_raw(channel::Outgoing::Message(message.clone()))
         .is_err()
     {
         return Err(OneshotError::Send(message));
@@ -101,7 +97,7 @@ mod tests {
         };
 
         fn msg(body: &str) -> SealedMessage {
-            Message { key: "recv", body }.sealed().unwrap()
+            Message { key: "recv", body }.sealed()
         }
 
         block_on(ex.run(async {

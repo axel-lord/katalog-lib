@@ -1,18 +1,16 @@
 //!  [Message] implementation.
 
-use ::core::fmt::{self, Debug};
+use ::core::{
+    fmt::{self, Debug},
+    hash::Hash,
+};
 
-use ::bytes::{Bytes, BytesMut};
-
-use crate::util::{self, KeySize, KeySizeError};
+use ::bytes::{Buf, BufMut, Bytes, BytesMut};
 
 #[cfg(feature = "serde")]
 /// A [Message] could not be serialized.
 #[derive(Debug, ::thiserror::Error)]
 pub enum SerializeMessageError {
-    /// Key was too large.
-    #[error(transparent)]
-    KeySize(#[from] KeySizeError),
     /// Message could not be serialized.
     #[error("could not serialize message\n{0}")]
     Serialize(#[from] ::rmp_serde::encode::Error),
@@ -28,20 +26,30 @@ pub struct SealedMessage {
 }
 
 impl SealedMessage {
+    /// Create a new sealed message.
+    pub(crate) fn new(content: Bytes) -> Result<Self, Bytes> {
+        let mut v = content.clone();
+        let Ok(key_size) = v.try_get_u64_le() else {
+            return Err(content);
+        };
+        if (v.len() as u64) < key_size {
+            return Err(content);
+        }
+        Ok(Self { content })
+    }
+
     /// Get key-body pair of sealed message.
-    fn key_body(&self) -> (&[u8], &[u8]) {
-        let (key_size, r) = self
-            .content
-            .split_first_chunk()
-            .expect("message should contain a key size");
-        let key_size = KeySize::from_le_bytes(*key_size);
-        r.split_at(key_size.into())
+    fn key_body(&self) -> (Bytes, Bytes) {
+        let mut content = self.content.clone();
+        let key_size = content.get_u64_le();
+        let key = content.copy_to_bytes(key_size as usize);
+
+        (key, content)
     }
 
     /// Get an [unsealed][Message] messag from this sealed message.
     pub fn unsealed(&self) -> Message<Bytes, Bytes> {
         let (key, body) = self.key_body();
-        let (key, body) = (self.content.slice_ref(key), self.content.slice_ref(body));
         Message { key, body }
     }
 }
@@ -62,14 +70,21 @@ impl Debug for SealedMessage {
         }
         let (key, body) = self.key_body();
         f.debug_struct("SealedMessage")
-            .field("key", &fmt_bytes(key))
-            .field("body", &fmt_bytes(body))
+            .field("key", &fmt_bytes(&key))
+            .field("body", &fmt_bytes(&body))
             .finish()
     }
 }
 
 /// A key-body message pair.
-#[derive(Debug, Clone, Copy)]
+///
+/// Implementations for comparison and hash traits
+/// use `AsRef<[u8]>`, due to this deserialized messages might
+/// not be able to be compared.
+///
+/// The [`serialized`][Message::serialized] and [`deserialized`][Message::deserialized] should
+/// be avoided when sending string-like types which implement `AsRef<[u8]>`.
+#[derive(Debug, Clone, Copy, Default)]
 pub struct Message<K, T> {
     /// Key of message.
     pub key: K,
@@ -156,17 +171,19 @@ impl<K, T> Message<K, T> {
     ///
     /// # Errors
     /// If the key is too long a [KeySizeError] is returned.
-    pub fn sealed(&self) -> Result<SealedMessage, KeySizeError>
+    pub fn sealed(&self) -> SealedMessage
     where
         K: AsRef<[u8]>,
         T: AsRef<[u8]>,
     {
         let Message { key, body } = self;
-        let mut msg = util::message_with_key(key.as_ref())?;
-        msg.extend_from_slice(body.as_ref());
-        Ok(SealedMessage {
-            content: msg.into(),
-        })
+        let (key, body) = (key.as_ref(), body.as_ref());
+        let mut content = BytesMut::new();
+        content.put_u64_le(key.len() as u64);
+        content.put_slice(key);
+        content.put_slice(body);
+        let content = Bytes::from(content);
+        SealedMessage { content }
     }
 
     #[cfg(feature = "serde")]
@@ -186,8 +203,12 @@ impl<K, T> Message<K, T> {
         use ::bytes::BufMut;
 
         let Message { key, body } = self;
-        let msg = util::message_with_key(key.as_ref())?.writer();
-        let mut ser = ::rmp_serde::Serializer::new(msg);
+        let key = key.as_ref();
+        let mut content = BytesMut::new();
+        content.put_u64_le(key.len() as u64);
+        content.put_slice(key);
+
+        let mut ser = ::rmp_serde::Serializer::new(content.writer());
         body.serialize(&mut ser)?;
 
         Ok(SealedMessage {
@@ -256,6 +277,69 @@ impl<'a, T> Message<&'a [u8], T> {
             key: L::LABEL.as_bytes(),
             body,
         }
+    }
+}
+
+impl<K1, T1, K2, T2> PartialEq<Message<K2, T2>> for Message<K1, T1>
+where
+    K1: AsRef<[u8]>,
+    T1: AsRef<[u8]>,
+    K2: AsRef<[u8]>,
+    T2: AsRef<[u8]>,
+{
+    fn eq(&self, other: &Message<K2, T2>) -> bool {
+        let Message { key, body } = self.as_slices();
+        let Message {
+            key: other_key,
+            body: other_body,
+        } = other.as_slices();
+
+        key == other_key && body == other_body
+    }
+}
+
+impl<K, T> Eq for Message<K, T>
+where
+    K: AsRef<[u8]>,
+    T: AsRef<[u8]>,
+{
+}
+
+impl<K1, T1, K2, T2> PartialOrd<Message<K2, T2>> for Message<K1, T1>
+where
+    K1: AsRef<[u8]>,
+    T1: AsRef<[u8]>,
+    K2: AsRef<[u8]>,
+    T2: AsRef<[u8]>,
+{
+    fn partial_cmp(&self, other: &Message<K2, T2>) -> Option<::core::cmp::Ordering> {
+        Some(self.as_slices().cmp(&other.as_slices()))
+    }
+}
+
+impl<K, T> Ord for Message<K, T>
+where
+    K: AsRef<[u8]>,
+    T: AsRef<[u8]>,
+{
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        let Message { key, body } = self.as_slices();
+        let Message {
+            key: other_key,
+            body: other_body,
+        } = other.as_slices();
+        key.cmp(other_key).then_with(|| body.cmp(other_body))
+    }
+}
+
+impl<K, T> Hash for Message<K, T>
+where
+    K: AsRef<[u8]>,
+    T: AsRef<[u8]>,
+{
+    fn hash<H: ::core::hash::Hasher>(&self, state: &mut H) {
+        self.key.as_ref().hash(state);
+        self.body.as_ref().hash(state);
     }
 }
 

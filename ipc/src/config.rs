@@ -3,8 +3,6 @@
 
 use ::core::time::Duration;
 
-use crate::util::MessageSize;
-
 /// Ipc configuration, contains message size limits, timeouts, and interrupt periods.
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -21,9 +19,9 @@ pub struct Config {
     /// when nothing is sent.
     pub read_timeout: Duration,
     /// Max received message size in bytes.
-    pub max_received_size: MessageSize,
+    pub max_received_size: u64,
     /// Max sent message size in bytes.
-    pub max_sent_size: MessageSize,
+    pub max_sent_size: u64,
     /// How many attempts will be made to connect to a listener.
     pub connection_attempts: u32,
     /// Base delay between connection attempts, will be multiplied by the attempt count.
