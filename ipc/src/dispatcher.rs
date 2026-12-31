@@ -700,7 +700,7 @@ mod tests {
                 r.static_key(KEY1.as_bytes())
                     .handler(async move |message| {
                         assert_eq!(
-                            message.deserialized_body::<&str>().unwrap(),
+                            message.body_deserialized::<&str>().unwrap(),
                             "Message From Connection"
                         );
                         recv.set(true);
@@ -716,7 +716,7 @@ mod tests {
             .handler(|r| {
                 r.static_key(KEY2.as_bytes())
                     .handler(async move |message| {
-                        assert_eq!(message.deserialized_body::<u32>().unwrap(), u32::MAX / 2);
+                        assert_eq!(message.body_deserialized::<u32>().unwrap(), u32::MAX / 2);
                         recv.set(true);
                     })
                     .fallback()
@@ -772,7 +772,7 @@ mod tests {
         let dispatcher = Dispatcher::builder()
             .handler(|r| {
                 r.static_key(b"-").handler(async move |message| {
-                    tx.push_back(message.deserialized_body::<String>().unwrap());
+                    tx.push_back(message.body_deserialized::<String>().unwrap());
                 })
             })
             .finish();
@@ -817,7 +817,7 @@ mod tests {
         let dispatcher = Dispatcher::builder()
             .handler(|r| {
                 r.static_key(b"-").handler(async move |message| {
-                    tx.push_back(message.deserialized_body::<String>().unwrap());
+                    tx.push_back(message.body_deserialized::<String>().unwrap());
                 })
             })
             .finish();
@@ -917,7 +917,7 @@ mod tests {
         let dispatcher = Dispatcher::builder()
             .handler(|r| {
                 r.static_key(b"-").handler(async move |message| {
-                    tx.push_back(message.deserialized_body::<String>().unwrap());
+                    tx.push_back(message.body_deserialized::<String>().unwrap());
                 })
             })
             .finish();
@@ -926,7 +926,7 @@ mod tests {
         let dispatcher_new = Dispatcher::builder()
             .handler(|r| {
                 r.static_key(b"-").handler(async move |message| {
-                    tx.push_back(message.deserialized_body::<i32>().unwrap());
+                    tx.push_back(message.body_deserialized::<i32>().unwrap());
                 })
             })
             .finish();
@@ -996,7 +996,7 @@ mod tests {
                 r.static_key(b"*")
                     .expects_response()
                     .handler(async |m, tx| {
-                        let [a, b] = m.deserialized_body::<[u64; 2]>().unwrap();
+                        let [a, b] = m.body_deserialized::<[u64; 2]>().unwrap();
                         _ = tx.send(
                             Message {
                                 key: b"=",
@@ -1009,7 +1009,7 @@ mod tests {
                     .static_key(b"+")
                     .expects_response()
                     .handler(async |m, tx| {
-                        let [a, b] = m.deserialized_body::<[u64; 2]>().unwrap();
+                        let [a, b] = m.body_deserialized::<[u64; 2]>().unwrap();
                         _ = tx.send(
                             Message {
                                 key: b"=",
@@ -1027,7 +1027,7 @@ mod tests {
         let (conn, tx) = Dispatcher::builder()
             .handler(|r| {
                 r.static_key(b"=").handler(async move |value| {
-                    queue.push_back(value.deserialized_body::<u64>().unwrap());
+                    queue.push_back(value.body_deserialized::<u64>().unwrap());
                 })
             })
             .finish()
@@ -1086,7 +1086,7 @@ mod tests {
                 r.static_key(b"+")
                     .expects_response()
                     .handler(async |m, tx| {
-                        let [a, b] = m.deserialized_body::<[u64; 2]>().unwrap();
+                        let [a, b] = m.body_deserialized::<[u64; 2]>().unwrap();
                         _ = tx.send(
                             Message {
                                 key: b"=",
@@ -1106,7 +1106,7 @@ mod tests {
                 r.static_key(b"=")
                     .expects_response()
                     .handler(async move |value, tx| {
-                        let value = value.deserialized_body::<u64>().unwrap();
+                        let value = value.body_deserialized::<u64>().unwrap();
                         if value < 32 {
                             _ = tx.send(
                                 Message {
@@ -1203,7 +1203,7 @@ mod tests {
         let (conn, _) = Dispatcher::builder()
             .handler(|r| {
                 r.static_key(b"hello").handler(async move |message| {
-                    tx.push_back(message.deserialized_body::<String>().unwrap());
+                    tx.push_back(message.body_deserialized::<String>().unwrap());
                 })
             })
             .finish()

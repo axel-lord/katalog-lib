@@ -80,10 +80,11 @@ impl Debug for SealedMessage {
 ///
 /// Implementations for comparison and hash traits
 /// use `AsRef<[u8]>`, due to this deserialized messages might
-/// not be able to be compared.
+/// not be able to be compared. This does however allow messages to be compared
+/// in more common circumstances.
 ///
-/// The [`serialized`][Message::serialized] and [`deserialized`][Message::deserialized] should
-/// be avoided when sending string-like types which implement `AsRef<[u8]>`.
+/// The [`serialized`][Message::serialized] and [`deserialized`][Message::deserialized]
+/// functions should be avoided when sending string-like types which implement `AsRef<[u8]>`.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Message<K, T> {
     /// Key of message.
@@ -93,84 +94,7 @@ pub struct Message<K, T> {
 }
 
 impl<K, T> Message<K, T> {
-    /// Get a `Message<Bytes, Bytes>` with the same content as the current message.
-    pub fn to_bytes_message(&self) -> Message<Bytes, Bytes>
-    where
-        K: AsRef<[u8]>,
-        T: AsRef<[u8]>,
-    {
-        let mut key = BytesMut::new();
-        key.extend_from_slice(self.key.as_ref());
-
-        let mut body = BytesMut::new();
-        body.extend_from_slice(self.body.as_ref());
-
-        let key = Bytes::from(key);
-        let body = Bytes::from(body);
-
-        Message { key, body }
-    }
-
-    /// Maps `Message<K, T> to `Message<V, T>` using the provided function.
-    pub fn map_key<V, F>(self, f: F) -> Message<V, T>
-    where
-        F: FnOnce(K) -> V,
-    {
-        let Self { key, body } = self;
-        Message { key: f(key), body }
-    }
-
-    /// Maps `Message<K, T> to `Message<K, V>` using the provided function.
-    pub fn map_body<V, F>(self, f: F) -> Message<K, V>
-    where
-        F: FnOnce(T) -> V,
-    {
-        let Self { key, body } = self;
-        Message { key, body: f(body) }
-    }
-
-    /// Get a message referencing the key and body of this message.
-    pub const fn by_ref(&self) -> Message<&K, &T> {
-        let Self { key, body } = self;
-        Message { key, body }
-    }
-
-    /// Get a message referencing the body and copying the key.
-    pub const fn body_by_ref(&self) -> Message<K, &T>
-    where
-        K: Copy,
-    {
-        let Self { key, body } = self;
-        Message { key: *key, body }
-    }
-
-    /// Get a `by_ref` message where the body is a string reference, if it is valid utf-8.
-    pub fn by_ref_utf8(&self) -> Option<Message<&K, &str>>
-    where
-        T: AsRef<[u8]>,
-    {
-        let Self { key, body } = self;
-        let body = str::from_utf8(body.as_ref()).ok()?;
-        Some(Message { key, body })
-    }
-
-    /// Get a message with a key and boyf of the `&[u8]` type.
-    pub fn as_slices(&self) -> Message<&[u8], &[u8]>
-    where
-        K: AsRef<[u8]>,
-        T: AsRef<[u8]>,
-    {
-        let Self { key, body } = self;
-        Message {
-            key: key.as_ref(),
-            body: body.as_ref(),
-        }
-    }
-
     /// Get a [sealed][SealedMessage] message from this message.
-    ///
-    /// # Errors
-    /// If the key is too long a [KeySizeError] is returned.
     pub fn sealed(&self) -> SealedMessage
     where
         K: AsRef<[u8]>,
@@ -190,9 +114,6 @@ impl<K, T> Message<K, T> {
     /// Get a [sealed][SealedMessage] by serializing the body of this message.
     ///
     /// # Errors
-    /// If the key is too long the [KeySize][SerializeMessageError::KeySize] variant
-    /// is returned.
-    ///
     /// If the message can't be serialized the [Serialize][SerializeMessageError::Serialize]
     /// variant is returned.
     pub fn serialized(&self) -> Result<SealedMessage, SerializeMessageError>
@@ -235,12 +156,86 @@ impl<K, T> Message<K, T> {
         })
     }
 
+    /// Get a `Message<Bytes, Bytes>` with the same content as the current message.
+    pub fn to_bytes(&self) -> Message<Bytes, Bytes>
+    where
+        K: AsRef<[u8]>,
+        T: AsRef<[u8]>,
+    {
+        let mut key = BytesMut::new();
+        key.extend_from_slice(self.key.as_ref());
+
+        let mut body = BytesMut::new();
+        body.extend_from_slice(self.body.as_ref());
+
+        let key = Bytes::from(key);
+        let body = Bytes::from(body);
+
+        Message { key, body }
+    }
+
+    /// Get a message with a key and boyf of the `&[u8]` type.
+    pub fn to_slices(&self) -> Message<&[u8], &[u8]>
+    where
+        K: AsRef<[u8]>,
+        T: AsRef<[u8]>,
+    {
+        let Self { key, body } = self;
+        Message {
+            key: key.as_ref(),
+            body: body.as_ref(),
+        }
+    }
+
+    /// Get a `by_ref` message where the body is a string reference, if it is valid utf-8.
+    pub fn to_utf8(&self) -> Option<Message<&K, &str>>
+    where
+        T: AsRef<[u8]>,
+    {
+        let Self { key, body } = self;
+        let body = str::from_utf8(body.as_ref()).ok()?;
+        Some(Message { key, body })
+    }
+
+    /// Get a message referencing the key and body of this message.
+    pub const fn by_ref(&self) -> Message<&K, &T> {
+        let Self { key, body } = self;
+        Message { key, body }
+    }
+
+    /// Get a message referencing the body and copying the key.
+    pub const fn body_by_ref(&self) -> Message<K, &T>
+    where
+        K: Copy,
+    {
+        let Self { key, body } = self;
+        Message { key: *key, body }
+    }
+
+    /// Maps `Message<K, T> to `Message<V, T>` using the provided function.
+    pub fn map_key<V, F>(self, f: F) -> Message<V, T>
+    where
+        F: FnOnce(K) -> V,
+    {
+        let Self { key, body } = self;
+        Message { key: f(key), body }
+    }
+
+    /// Maps `Message<K, T> to `Message<K, V>` using the provided function.
+    pub fn map_body<V, F>(self, f: F) -> Message<K, V>
+    where
+        F: FnOnce(T) -> V,
+    {
+        let Self { key, body } = self;
+        Message { key, body: f(body) }
+    }
+
     #[cfg(feature = "serde")]
     /// Deserialize the body of this message.
     ///
     /// # Errors
     /// If the deserialization fails the error is forwarded.
-    pub fn deserialized_body<'t, V>(&'t self) -> Result<V, ::rmp_serde::decode::Error>
+    pub fn body_deserialized<'t, V>(&'t self) -> Result<V, ::rmp_serde::decode::Error>
     where
         T: AsRef<[u8]>,
         V: ::serde::Deserialize<'t>,
@@ -288,11 +283,11 @@ where
     T2: AsRef<[u8]>,
 {
     fn eq(&self, other: &Message<K2, T2>) -> bool {
-        let Message { key, body } = self.as_slices();
+        let Message { key, body } = self.to_slices();
         let Message {
             key: other_key,
             body: other_body,
-        } = other.as_slices();
+        } = other.to_slices();
 
         key == other_key && body == other_body
     }
@@ -313,7 +308,7 @@ where
     T2: AsRef<[u8]>,
 {
     fn partial_cmp(&self, other: &Message<K2, T2>) -> Option<::core::cmp::Ordering> {
-        Some(self.as_slices().cmp(&other.as_slices()))
+        Some(self.to_slices().cmp(&other.to_slices()))
     }
 }
 
@@ -323,11 +318,11 @@ where
     T: AsRef<[u8]>,
 {
     fn cmp(&self, other: &Self) -> core::cmp::Ordering {
-        let Message { key, body } = self.as_slices();
+        let Message { key, body } = self.to_slices();
         let Message {
             key: other_key,
             body: other_body,
-        } = other.as_slices();
+        } = other.to_slices();
         key.cmp(other_key).then_with(|| body.cmp(other_body))
     }
 }
