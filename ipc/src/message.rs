@@ -13,7 +13,7 @@ use ::bytes::{Buf, BufMut, Bytes, BytesMut};
 pub enum SerializeMessageError {
     /// Message could not be serialized.
     #[error("could not serialize message\n{0}")]
-    Serialize(#[from] ::rmp_serde::encode::Error),
+    Serialize(#[from] ::serde_json::Error),
 }
 
 #[cfg(feature = "serde")]
@@ -22,7 +22,7 @@ pub enum SerializeMessageError {
 pub enum DeserializeMessageError {
     /// Message could not be serialized.
     #[error("could not deserialize message\n{0}")]
-    Deserialize(#[from] ::rmp_serde::decode::Error),
+    Deserialize(#[from] ::serde_json::Error),
 }
 
 /// A message that has been sealed and is ready to be sent.
@@ -138,7 +138,7 @@ impl<K, T> Message<K, T> {
         content.put_u64_le(key.len() as u64);
         content.put_slice(key);
 
-        let mut ser = ::rmp_serde::Serializer::new(content.writer());
+        let mut ser = ::serde_json::Serializer::new(content.writer());
         body.serialize(&mut ser)?;
 
         Ok(SealedMessage {
@@ -158,7 +158,7 @@ impl<K, T> Message<K, T> {
         T: AsRef<[u8]>,
         V: ::serde::Deserialize<'t>,
     {
-        let body = ::rmp_serde::from_slice(self.body.as_ref())?;
+        let body = ::serde_json::from_slice(self.body.as_ref())?;
         Ok(Message {
             key: &self.key,
             body,
@@ -249,7 +249,7 @@ impl<K, T> Message<K, T> {
         T: AsRef<[u8]>,
         V: ::serde::Deserialize<'t>,
     {
-        ::rmp_serde::from_slice(self.body.as_ref()).map_err(DeserializeMessageError::Deserialize)
+        ::serde_json::from_slice(self.body.as_ref()).map_err(DeserializeMessageError::Deserialize)
     }
 }
 
